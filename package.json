@@ -1,0 +1,13 @@
+{
+  "name": "portbook",
+  "version": "0.1.0",
+  "description": "A machine-wide port reservation registry so multiple dev servers and AI agents stop colliding on ports.",
+  "type": "module",
+  "bin": { "portbook": "bin/portbook.js" },
+  "exports": { ".": "./src/registry.js" },
+  "files": ["bin", "src", "AGENTS.md", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node bin/portbook.js", "test": "node test/smoke.js" },
+  "keywords": ["ports", "registry", "devtools", "ai-agents", "port-allocation", "reservation", "mycnc"],
+  "license": "MIT"
+}
