@@ -143,7 +143,7 @@ function render(e) {
   // Ghosts
   if (!e.ghosts.length) $("ghosts").innerHTML = `<div class="empty">None — every reservation is actually listening.</div>`;
   else $("ghosts").innerHTML = `<table><thead><tr><th>Port</th><th>Project</th><th>Purpose</th><th></th></tr></thead><tbody>` +
-    e.ghosts.map((g) => `<tr><td class="port">${esc(g.port)}</td><td><b>${esc(g.project)}</b></td><td class="what"><span class="sub">${esc(g.purpose || "")}</span></td><td class="row-actions"><button data-release="${esc(g.port)}">release</button></td></tr>`).join("") +
+    e.ghosts.map((g) => `<tr><td class="port">${esc(g.port)}</td><td><b>${esc(g.project)}</b></td><td class="what"><span class="sub">${esc(g.purpose || "")}</span></td><td class="row-actions"><button data-release="${esc(g.port)}"${g.machine ? ` data-machine="${esc(g.machine)}"` : ""}>release</button></td></tr>`).join("") +
     `</tbody></table>`;
 }
 
@@ -172,7 +172,14 @@ async function refresh() {
 
 document.addEventListener("click", async (ev) => {
   const rel = ev.target.getAttribute && ev.target.getAttribute("data-release");
-  if (rel) { await api("/api/release", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ port: Number(rel) }) }); refresh(); }
+  if (rel) {
+    // Scope the release to the ghost's own machine so in fleet mode we don't wipe that port on EVERY
+    // machine that holds it. Legacy rows without a machine fall back to the (single-machine) unscoped call.
+    const machine = ev.target.getAttribute("data-machine");
+    const payload = machine ? { port: Number(rel), machine } : { port: Number(rel) };
+    await api("/api/release", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+    refresh();
+  }
 });
 $("gc").onclick = async () => { await api("/api/gc", { method:"POST" }); refresh(); };
 

@@ -9,3 +9,4 @@ node_modules/**
 jsconfig.json
 **/tsconfig.json
 **/*.map
+test-extension.mjs

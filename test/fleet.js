@@ -55,6 +55,12 @@ ok("release is scoped to beta (removes only beta's 45000)", rel === 1);
 const after = await client.list();
 ok("alpha's 45000 survives beta's release", after.filter((r) => r.port === 45000 && r.machine === "alpha").length === 1);
 
+// Concurrent auto-pick on the SAME machine must hand out DISTINCT ports (retry-on-ledger-conflict),
+// not collapse to a single winner. Run last — it introduces a third machine, "gamma".
+asMachine("gamma");
+const concurrent = await Promise.all(Array.from({ length: 5 }, () => client.reserve({ project: "g", count: 1, rangeStart: 47000, rangeEnd: 47050 })));
+ok("concurrent same-machine auto-pick yields 5 distinct ports", new Set(concurrent.flat().map((r) => r.port)).size === 5);
+
 srv.close();
 fs.rmSync(process.env.PORTBOOK_DIR, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);

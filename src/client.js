@@ -20,8 +20,9 @@ async function api(path, init) {
   try { res = await fetch(base() + path, init); }
   catch (e) { throw new Error(`cannot reach portbook server at ${base()} (${e?.message || e})`); }
   const text = await res.text();
-  let body; try { body = text ? JSON.parse(text) : {}; } catch { body = { error: text }; }
+  let body, parsed = true; try { body = text ? JSON.parse(text) : {}; } catch { parsed = false; body = { error: text }; }
   if (!res.ok) throw new Error(body?.error || `portbook server returned ${res.status}`);
+  if (!parsed) throw new Error(`portbook server returned a non-JSON response (${res.status}) — is ${base()} actually a portbook server?`);
   return body;
 }
 const get = (path) => api(path, {});
@@ -40,26 +41,34 @@ export async function reserve(opts = {}) {
   const rangeStart = opts.rangeStart || 4000;
   const rangeEnd = opts.rangeEnd || 4999;
 
-  const taken = new Set((await get("/api/list?raw=1")).filter((r) => r.machine === machine).map((r) => r.port));
-  const chosen = [];
-  if (port != null) {
-    if (taken.has(port)) throw new Error(`port ${port} is already reserved on ${machine}`);
-    if (!adopt && !(await isPortFree(port, host))) throw new Error(`port ${port} is in use on ${machine} at the OS level. Use --adopt if it's your own service.`);
-    chosen.push(port);
-  } else {
-    for (let p = rangeStart; p <= rangeEnd && chosen.length < count; p++) {
-      if (!taken.has(p) && (await isPortFree(p, host))) chosen.push(p);
-    }
-    if (chosen.length < count) throw new Error(`could not find ${count} free port(s) in ${rangeStart}-${rangeEnd} on ${machine}`);
-  }
-  const made = [];
-  for (const p of chosen) {
+  // Commit one resolved port to the shared ledger. The server runs the authoritative machine-scoped
+  // conflict check under its lock (probe:false — we already verified OS-freeness on this machine).
+  const commit = async (p) => {
     const r = await post("/api/reserve", {
       project: opts.project, port: p, machine, probe: false, adopt,
       purpose: opts.purpose ?? null, owner: opts.owner ?? null, pid: opts.pid ?? null, ttlSec: opts.ttlSec ?? null, host,
     });
-    made.push(...(Array.isArray(r) ? r : [r]));
+    return Array.isArray(r) ? r[0] : r;
+  };
+  const isConflict = (e) => /already reserved on/.test(e?.message || "");
+
+  if (port != null) {
+    if (!adopt && !(await isPortFree(port, host))) throw new Error(`port ${port} is in use on ${machine} at the OS level. Use --adopt if it's your own service.`);
+    return [await commit(port)]; // a ledger conflict on a SPECIFIC port surfaces as-is (can't retry it)
   }
+
+  // Auto-pick: the /api/list snapshot is only a hint; the per-port commit is the real guard. On a
+  // ledger CONFLICT (a concurrent client on this machine grabbed it first) we advance to the next
+  // free port — but never swallow an OS-busy/other error. This keeps concurrent auto-pick yielding
+  // distinct ports, matching local single-machine behavior.
+  const taken = new Set((await get("/api/list?raw=1")).filter((r) => r.machine === machine).map((r) => r.port));
+  const made = [];
+  for (let p = rangeStart; p <= rangeEnd && made.length < count; p++) {
+    if (taken.has(p) || !(await isPortFree(p, host))) continue;
+    try { made.push(await commit(p)); taken.add(p); }
+    catch (e) { if (isConflict(e)) { taken.add(p); continue; } throw e; }
+  }
+  if (made.length < count) throw new Error(`could not find ${count} free port(s) in ${rangeStart}-${rangeEnd} on ${machine}`);
   return made;
 }
 

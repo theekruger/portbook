@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "portbook",
   "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/TheeKruger/portbook.git", "directory": "integrations/vscode" },
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Other"],
   "keywords": ["ports", "registry", "devtools", "containers", "cursor", "windsurf"],
