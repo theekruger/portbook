@@ -1,0 +1,71 @@
+// portbook serve — a tiny, dependency-free HTTP server (Node's built-in `http`) that exposes the
+// registry + ecosystem as JSON and serves the single-page dashboard. It binds to 127.0.0.1 by default
+// (local-only); pass a tailnet IP via `--bind` to make it the shared "fleet" server (see docs/FLEET.md).
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { reserve, release, gc, list, check, scan, annotate } from "./registry.js";
+import { ecosystem } from "./environments.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_FILE = path.join(__dirname, "..", "public", "index.html");
+
+function send(res, code, body, type = "application/json") {
+  const data = type === "application/json" ? JSON.stringify(body, null, 2) : body;
+  res.writeHead(code, {
+    "Content-Type": type,
+    "Content-Length": Buffer.byteLength(data),
+    // Localhost-only data; permissive CORS lets editor/webview integrations read it directly.
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let s = "";
+    req.on("data", (d) => { s += d; if (s.length > 1 << 20) req.destroy(); });
+    req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } });
+  });
+}
+
+export function createServer() {
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, "http://localhost");
+      const p = url.pathname;
+      if (req.method === "OPTIONS") return send(res, 204, "");
+
+      if (req.method === "GET" && (p === "/" || p === "/index.html")) {
+        return send(res, 200, fs.readFileSync(UI_FILE, "utf8"), "text/html; charset=utf-8");
+      }
+      if (req.method === "GET" && p === "/api/ecosystem") return send(res, 200, await ecosystem());
+      if (req.method === "GET" && p === "/api/scan") return send(res, 200, await scan());
+      if (req.method === "GET" && p === "/api/list") {
+        const project = url.searchParams.get("project") || undefined;
+        return send(res, 200, await annotate(list({ project })));
+      }
+      if (req.method === "GET" && p.startsWith("/api/check/")) return send(res, 200, await check(Number(p.split("/").pop())));
+
+      if (req.method === "POST" && p === "/api/reserve") return send(res, 200, await reserve(await readBody(req)));
+      if (req.method === "POST" && p === "/api/release") return send(res, 200, { released: await release(await readBody(req)) });
+      if (req.method === "POST" && p === "/api/gc") return send(res, 200, { reclaimed: (await gc()).length });
+
+      return send(res, 404, { error: "not found", path: p });
+    } catch (e) {
+      send(res, 400, { error: e?.message || String(e) });
+    }
+  });
+}
+
+// Starts the server and resolves with the live http.Server (listening). Caller keeps the process up.
+export function serve({ port = 7800, bind = "127.0.0.1" } = {}) {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once("error", reject);
+    srv.listen(port, bind, () => resolve(srv));
+  });
+}

@@ -18,7 +18,10 @@ npm link        # puts `portbook` on your PATH (no dependencies; Node >= 18)
 portbook reserve --project jobgetter --port 4100 --purpose "seeker origin" --owner claude
 portbook reserve --project hermes --count 1 --range 4200-4299   # auto-pick a free one
 portbook check 4100
-portbook list
+portbook list                                # reserved ports + live BOUND state (yes/no/stale)
+portbook scan --range 4000-9000              # what's ACTUALLY listening; flags unmanaged ports
+portbook env                                 # full ecosystem: host ports + containers + WSL
+portbook serve --open                        # live web dashboard at http://localhost:7800
 portbook release --project hermes
 portbook gc                                  # reclaim dead-PID / expired holds
 portbook where                               # registry file path
@@ -27,21 +30,48 @@ portbook where                               # registry file path
 ```bash
 PORT=$(portbook reserve --project foo --count 1)
 ```
+Add `--json` to `reserve` and `list` for machine-readable output (`check` is always JSON), so agents
+and scripts can introspect without scraping columns:
+```bash
+portbook list --json | jq '.[] | select(.bound==false)'   # reserved but not actually running
+```
+
+`list` reflects reality, not just bookkeeping: **BOUND** reads the OS's own listener table, so a
+service bound only to a specific interface (e.g. a Tailscale IP) still shows `yes`. `scan` goes
+further and shows *everything* listening on the machine — including ports **not** in portbook — so
+you can see your whole port picture at a glance and spot collisions before they happen.
+
+### Ecosystem view & dashboard
+`portbook env` widens the lens to your whole machine: host listeners **plus** the containers running
+under Docker / Rancher / nerdctl — each host port labeled with the container that owns it (e.g.
+`6379 → alkahest-redis`) — plus detected WSL distros. `portbook serve` puts the same picture in a
+**zero-dependency live web dashboard** (Node's built-in `http` + one static HTML page — no framework,
+no build step). It's also the server the [fleet design](docs/FLEET.md) builds on: bind it to a
+Tailscale IP (`--bind`) and the very same process becomes the shared registry for every machine.
+
+> Sub-environments come in two kinds. **Containers** are discoverable from the host (we read each
+> one's published port map). **VMs / other machines / inside-WSL** are not — the model for those is a
+> tiny portbook reporter running *inside* each, reporting up to `portbook serve`. See
+> [docs/FLEET.md](docs/FLEET.md).
 
 ## How it works
-- **Storage:** one JSON at `~/.portbook/registry.json` (override with `PORTBOOK_DIR`).
+- **Storage:** one JSON at `~/.portbook/registry.json` (override with `PORTBOOK_DIR`). Each entry records who/why/PID/TTL plus the `machine` (hostname) that holds it.
 - **Concurrency-safe:** an atomic `mkdir` lock serializes reserve/release across processes; writes are atomic (temp + rename); a stale lock (>15s) is reclaimed automatically.
-- **OS-reconciled:** `reserve` verifies a port is genuinely free at the OS level before granting; `gc` (and every `reserve`) reclaims reservations whose PID is dead or whose TTL expired.
+- **OS-reconciled:** `reserve` verifies a port is genuinely free at the OS level before granting; `list`/`scan` read the live listener table to show what's truly bound; `gc` (and every `reserve`) reclaims reservations whose PID is dead or whose TTL expired. `list`/`scan` never mutate — only `reserve`/`release`/`gc` do.
 
 ## For AI agents
 See **[AGENTS.md](./AGENTS.md)** — the one rule that makes this work: *never hardcode a port; reserve first, release on stop.* Drop that section into your project's `CLAUDE.md` / `AGENTS.md`.
 
 ## Programmatic use
 ```js
-import { reserve, release, check } from "portbook";
+import { reserve, release, check, list, annotate, scan } from "portbook";
+import { ecosystem } from "portbook/environments";
 const [{ port }] = await reserve({ project: "myapp", count: 1, owner: "agent", pid: process.pid });
+const live = await annotate(list());      // reserved ports + { bound, stale } from live OS state
+const { unmanaged, ghosts } = await scan(); // listening-but-unreserved / reserved-but-not-listening
+const eco = await ecosystem();              // host + containers + WSL, all cross-referenced
 ```
 
 ## Roadmap
 - **OSS core (this):** the local CLI + library — free.
-- **Fleet tier:** a shared registry across multiple machines + a live dashboard ("who's on what, everywhere"), team reservations, and conflict alerts — the paid layer, and a natural module of a broader agent control plane (MyCnC).
+- **Fleet tier:** a shared registry across multiple machines + a live dashboard ("who's on what, everywhere"), team reservations, and conflict alerts — the paid layer, and a natural module of a broader agent control plane (MyCnC). The data model already carries a per-reservation `machine`; the design is written up in **[docs/FLEET.md](./docs/FLEET.md)** (one authority + thin clients over your existing Tailscale mesh — *not* a synced file, and that doc explains why).

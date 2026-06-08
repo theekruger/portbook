@@ -18,8 +18,15 @@ rule that prevents incidents like one agent silently killing another project's r
 2. **Record the PID** when you can (`--pid <serverPid>`) so a crash auto-frees the port on the next
    `reserve`/`gc`. For ephemeral work, use a TTL (`--ttl 3600`).
 3. **Release on stop.** `portbook release --project <project>` (or `--port <p>`).
-4. **Before touching a port you didn't reserve,** run `portbook check <port>` and `portbook list`.
-   If you see stale entries, `portbook gc` reclaims dead/expired ones.
+4. **Before touching a port you didn't reserve,** run `portbook check <port>` and `portbook list`
+   (the **BOUND** column shows what's actually listening right now). `portbook scan` shows *every*
+   listening port on the machine — including ones nobody reserved — and `portbook env` widens that to
+   the whole ecosystem (host ports labeled with their owning **container**, plus WSL distros), so use
+   them to find collisions and unmanaged services. If you see stale entries, `portbook gc` reclaims
+   dead/expired ones. `portbook serve` opens a live web dashboard of all of the above.
+5. **Scripting?** Add `--json` to `reserve`/`list` (and `check` is always JSON) so you can parse the
+   result instead of scraping columns — e.g. `portbook list --json` gives each port's `bound`/`stale`
+   state.
 
 ## Known reserved blocks (do not bind these unless they're yours)
 - **jobgetter** → `4100`, `4101`, `4102` (seeker / employer / admin origins) + `8443`–`8445`
