@@ -27,6 +27,7 @@ Usage:
   portbook scan [--range <a-b>] [--json]                    # what's ACTUALLY listening on this machine
   portbook env [--json]                                     # full ecosystem: host + containers + WSL
   portbook serve [--port 7800] [--bind 127.0.0.1] [--open]  # live web dashboard (zero-dependency)
+  portbook mcp                                              # MCP stdio server (JSON-RPC) for AI agent harnesses
   portbook check <port>                                     # is a port reserved and/or OS-free? (JSON)
   portbook gc                                               # reclaim dead-PID / expired reservations
   portbook where                                            # print the registry file path
@@ -166,6 +167,11 @@ async function main() {
       console.log(`portbook dashboard → http://${shown}:${port}   (Ctrl-C to stop)`);
       if (a.open) openBrowser(`http://${shown}:${port}`);
       return; // the http server keeps the process alive
+    }
+    if (cmd === "mcp") {
+      const { runMcpServer } = await import("../src/mcp.js");
+      await runMcpServer(); // speaks JSON-RPC over stdio; keeps the process alive until stdin ends
+      return;
     }
     if (cmd === "check") {
       const port = num(argv[1]) ?? num(a.port);

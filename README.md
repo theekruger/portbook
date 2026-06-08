@@ -62,6 +62,18 @@ Tailscale IP (`--bind`) and the very same process becomes the shared registry fo
 ## For AI agents
 See **[AGENTS.md](./AGENTS.md)** — the one rule that makes this work: *never hardcode a port; reserve first, release on stop.* Drop that section into your project's `CLAUDE.md` / `AGENTS.md`.
 
+## Integrations
+Drive portbook from the tools you already use — all thin clients over the same zero-dependency core.
+Full guide: **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)**.
+
+- **AI agent harnesses** (Claude Code, Codex, Cursor, Windsurf, Hermes) — the **MCP server**: `portbook mcp`
+  speaks JSON-RPC over stdio and exposes `reserve`/`release`/`list`/`check`/`scan`/`ecosystem`/`gc` as tools.
+  Config + per-client setup in [integrations/mcp/](integrations/mcp/) (e.g. `claude mcp add portbook -- portbook mcp`).
+- **VS Code / Cursor / Windsurf** — a thin, buildless extension (status bar + live Ports view): [integrations/vscode/](integrations/vscode/).
+- **Zed** — task recipes that call the CLI: [integrations/zed/](integrations/zed/).
+- **JetBrains** (IntelliJ/PyCharm/WebStorm/…) — External Tools entries: [integrations/jetbrains/](integrations/jetbrains/).
+- **Anything else** — the HTTP API (`portbook serve`) + the `--json` CLI.
+
 ## Programmatic use
 ```js
 import { reserve, release, check, list, annotate, scan } from "portbook";
