@@ -16,8 +16,11 @@ const base = () => {
 };
 
 async function api(path, init) {
+  // Send the bearer token when $PORTBOOK_TOKEN is set (required by a token-protected / Cloud server).
+  const headers = { ...(init && init.headers) };
+  if (process.env.PORTBOOK_TOKEN) headers.authorization = `Bearer ${process.env.PORTBOOK_TOKEN}`;
   let res;
-  try { res = await fetch(base() + path, init); }
+  try { res = await fetch(base() + path, { ...init, headers }); }
   catch (e) { throw new Error(`cannot reach portbook server at ${base()} (${e?.message || e})`); }
   const text = await res.text();
   let body, parsed = true; try { body = text ? JSON.parse(text) : {}; } catch { parsed = false; body = { error: text }; }

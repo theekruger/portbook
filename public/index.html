@@ -94,7 +94,19 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 
-async function api(path, opts) { const r = await fetch(path, opts); return r.json(); }
+async function api(path, opts) {
+  // If the server is token-protected, send a token from localStorage; on 401 prompt once and retry.
+  const t = localStorage.getItem("portbook_token");
+  const headers = Object.assign({}, opts && opts.headers, t ? { authorization: "Bearer " + t } : {});
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  if (r.status === 401) {
+    const entered = window.prompt("This portbook server requires a token (PORTBOOK_TOKEN):");
+    if (!entered) throw new Error("unauthorized");
+    localStorage.setItem("portbook_token", entered);
+    return api(path, opts);
+  }
+  return r.json();
+}
 
 function chip(label, value) { return `<span class="chip">${esc(label)} <b>${esc(value)}</b></span>`; }
 

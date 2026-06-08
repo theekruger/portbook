@@ -38,11 +38,18 @@ function readBody(req) {
 }
 
 export function createServer() {
+  const token = process.env.PORTBOOK_TOKEN || null; // optional bearer auth, fixed at server launch
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://localhost");
       const p = url.pathname;
       if (req.method === "OPTIONS") return send(res, 204, "");
+      // When a token is configured, gate the DATA (/api/*). The dashboard shell (GET /) stays public —
+      // it carries no data and prompts for the token in the browser; CLI/library clients send
+      // `Authorization: Bearer <token>`. Without $PORTBOOK_TOKEN the server is open (local default).
+      if (token && p.startsWith("/api/") && req.headers["authorization"] !== `Bearer ${token}`) {
+        return send(res, 401, { error: "unauthorized — this portbook server requires a matching PORTBOOK_TOKEN" });
+      }
 
       if (req.method === "GET" && (p === "/" || p === "/index.html")) {
         return send(res, 200, fs.readFileSync(UI_FILE, "utf8"), "text/html; charset=utf-8");

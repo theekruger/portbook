@@ -197,7 +197,7 @@ async function main() {
       const { serve } = await import("../src/server.js");
       await serve({ port, bind });
       const shown = bind === "0.0.0.0" ? "localhost" : bind;
-      console.log(`portbook dashboard → http://${shown}:${port}   (Ctrl-C to stop)`);
+      console.log(`portbook dashboard → http://${shown}:${port}   (Ctrl-C to stop)${process.env.PORTBOOK_TOKEN ? "   · token auth ON" : ""}`);
       if (a.open) openBrowser(`http://${shown}:${port}`);
       return; // the http server keeps the process alive
     }

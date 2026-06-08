@@ -132,11 +132,13 @@ So:
 
 ## Trust & operational notes
 
-- **It's cooperative, not authenticated.** The server accepts the `machine` name and the
-  already-done OS check (`probe:false`) that a client sends — it can't verify another machine's OS or
-  identity, so a misbehaving client could reserve under another machine's name. Run `portbook serve`
-  bound to a **private** interface (your Tailscale IP), never the public internet; add a shared token
-  or tailnet ACLs if you need more. Same trust model as any internal dev service.
+- **Optionally token-protected.** Set `PORTBOOK_TOKEN=<secret>` when you run `portbook serve` and the
+  server gates the data API (`/api/*`) behind `Authorization: Bearer <secret>` (returning 401 without
+  it). Clients send it automatically when the same `PORTBOOK_TOKEN` is in their environment, and the
+  browser dashboard prompts for it once. Beyond the token it's cooperative — the server trusts the
+  `machine` name and OS check a client sends (it can't verify another machine's OS or identity) — so
+  still bind it to a **private** interface (your Tailscale IP), never the public internet. Same trust
+  model as any internal dev service.
 - **Use `--ttl` (or `--pid`) on fleet reservations.** Only the owning machine can tell whether its PID
   is alive, so the server can't reclaim a *crashed* machine's dead-PID holds. A TTL lets the server
   expire them automatically; without one, a hard crash leaks the hold until that machine runs `gc`

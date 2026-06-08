@@ -82,7 +82,9 @@ Cloud is the **same** `portbook serve` core, made multi-tenant and hosted:
 
 ## To ship Cloud (build checklist — none of this is built yet)
 
-1. Optional `PORTBOOK_TOKEN` bearer auth in `src/server.js` + `src/client.js` *(also ships to OSS self-host)*.
+1. ~~Optional `PORTBOOK_TOKEN` bearer auth in `src/server.js` + `src/client.js`~~ — **done** (shipped to
+   the OSS server; self-hosters get a token-protected fleet server today). Cloud extends it to
+   per-account tokens.
 2. Multi-tenant storage (a registry per account) + persistence + automatic backups/restore.
 3. Hosting (a small VM or serverless function) + TLS + a domain.
 4. Stripe billing + a minimal account / token-issuance flow.
