@@ -1,8 +1,30 @@
 # portbook fleet — coordinating ports across machines
 
-> Status: **design, not yet implemented.** The local tool stays single-machine. This document is the
-> blueprint for the cross-machine ("fleet") tier, and the v0.1 data model already carries the
-> `machine` field it needs, so adopting this later is additive — no migration of existing data.
+> Status: **implemented** (the shared-registry core). Set `PORTBOOK_SERVER=http://<host>:7800` and a
+> machine's `reserve`/`release`/`list`/`check`/`gc` coordinate against that shared `portbook serve`
+> authority instead of its local file; `portbook report` pushes a machine's ecosystem up and
+> `portbook fleet` shows every machine. Conflicts are per-machine (two machines can both use 5000).
+> Still local-only by design: a live multi-machine dashboard and auth hardening are the next steps.
+
+## Using it today
+
+```bash
+# On one always-on node (bind to its tailnet IP so only your tailnet can reach it):
+portbook serve --bind 100.x.y.z --port 7800
+
+# On every machine (set once in your shell profile):
+export PORTBOOK_SERVER=http://100.x.y.z:7800
+export PORTBOOK_MACHINE=$(hostname)        # optional; defaults to the hostname
+
+portbook reserve --project web --count 1   # reserves against the shared registry
+portbook list                              # shows every machine's holds (MACHINE column)
+portbook report                            # push this machine's containers/ports to the fleet view
+portbook fleet                             # who's on what, everywhere
+```
+
+Unset `PORTBOOK_SERVER` and everything falls back to the local file — a laptop off the tailnet still
+works fully offline. A reporter *inside* a VM/container can set `PORTBOOK_MACHINE` to a logical name
+so its ports show up under that machine in the fleet view.
 
 ## The problem with "just sync the file"
 

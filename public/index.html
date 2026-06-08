@@ -79,6 +79,11 @@
     <div class="note">Ports <em>inside</em> a distro aren't visible from the host. Run a portbook reporter inside it to include them (fleet mode).</div>
   </section>
 
+  <section id="fleetSection" hidden>
+    <h2>Fleet — machines sharing this registry</h2>
+    <div id="fleet"></div>
+  </section>
+
   <section>
     <h2>Ghosts — reserved, but nothing is listening</h2>
     <div id="ghosts"></div>
@@ -142,8 +147,27 @@ function render(e) {
     `</tbody></table>`;
 }
 
+async function refreshFleet(localMachine) {
+  let f; try { f = await api("/api/fleet"); } catch { return; }
+  const counts = {};
+  for (const r of f.reservations) counts[r.machine] = (counts[r.machine] || 0) + 1;
+  const names = [...new Set([...Object.keys(counts), ...Object.keys(f.reports || {})])];
+  if (names.length <= 1) { $("fleetSection").hidden = true; return; } // single machine — nothing to show
+  $("fleetSection").hidden = false;
+  const rows = names.sort().map((m) => {
+    const rep = (f.reports || {})[m];
+    const s = rep && rep.ecosystem && rep.ecosystem.summary;
+    const here = m === localMachine ? ' <span class="tag managed">this machine</span>' : "";
+    const reported = s ? `${esc(s.listening)} listening · ${esc(s.containers)} containers` : "not reported";
+    const seen = rep ? new Date(rep.at).toLocaleTimeString() : "—";
+    return `<tr><td><b>${esc(m)}</b>${here}</td><td>${esc(counts[m] || 0)} reserved</td><td class="what"><span class="sub">${reported}</span></td><td class="what"><span class="sub">${esc(seen)}</span></td></tr>`;
+  }).join("");
+  $("fleet").innerHTML = `<table><thead><tr><th>Machine</th><th>Reservations</th><th>Reported</th><th>Last report</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 async function refresh() {
-  try { render(await api("/api/ecosystem")); } catch (e) { $("updated").textContent = "error: " + e.message; }
+  try { const e = await api("/api/ecosystem"); render(e); refreshFleet(e.machine); }
+  catch (e) { $("updated").textContent = "error: " + e.message; }
 }
 
 document.addEventListener("click", async (ev) => {

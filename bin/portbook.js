@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { reserve, release, list, check, gc, scan, annotate, FILE } from "../src/registry.js";
+import { reserve, release, list, check, gc, scan, annotate, machineName, FILE } from "../src/registry.js";
 import { ecosystem } from "../src/environments.js";
 
 function parseArgs(argv) {
@@ -30,7 +30,12 @@ Usage:
   portbook mcp                                              # MCP stdio server (JSON-RPC) for AI agent harnesses
   portbook check <port>                                     # is a port reserved and/or OS-free? (JSON)
   portbook gc                                               # reclaim dead-PID / expired reservations
-  portbook where                                            # print the registry file path
+  portbook fleet                                            # all machines' reservations (needs PORTBOOK_SERVER)
+  portbook report                                           # push this machine's ecosystem to the fleet server
+  portbook where                                            # print the registry file path (or server URL in fleet mode)
+
+Fleet mode: set PORTBOOK_SERVER=http://<host>:7800 and reserve/release/list/check/gc coordinate
+against that shared server; PORTBOOK_MACHINE overrides this machine's name. See docs/FLEET.md.
 
 Examples:
   portbook reserve --project jobgetter --port 4100 --purpose "seeker origin" --owner claude
@@ -43,9 +48,14 @@ function fmt(rows) {
   if (!rows.length) return "(no reservations)";
   const pad = (s, n) => String(s ?? "").padEnd(n);
   const liveOf = (r) => (r.bound == null ? "?" : r.stale ? "stale" : r.bound ? "yes" : "no");
-  const head = `${pad("PORT", 6)} ${pad("PROJECT", 16)} ${pad("BOUND", 6)} ${pad("PID", 8)} ${pad("PURPOSE", 24)} OWNER`;
+  // Show a MACHINE column only in genuine fleet mode: 2+ distinct *named* machines. Old reservations
+  // without a `machine` field (undefined) don't count, so single-machine output stays unchanged.
+  const multi = new Set(rows.map((r) => r.machine).filter(Boolean)).size > 1;
+  const mcol = multi ? `${pad("MACHINE", 16)} ` : "";
+  const mval = (r) => (multi ? `${pad((r.machine || "-").slice(0, 16), 16)} ` : "");
+  const head = `${pad("PORT", 6)} ${mcol}${pad("PROJECT", 16)} ${pad("BOUND", 6)} ${pad("PID", 8)} ${pad("PURPOSE", 24)} OWNER`;
   const lines = rows.map(
-    (r) => `${pad(r.port, 6)} ${pad(r.project, 16)} ${pad(liveOf(r), 6)} ${pad(r.pid ?? "-", 8)} ${pad((r.purpose || "").slice(0, 24), 24)} ${r.owner || "-"}`
+    (r) => `${pad(r.port, 6)} ${mval(r)}${pad(r.project, 16)} ${pad(liveOf(r), 6)} ${pad(r.pid ?? "-", 8)} ${pad((r.purpose || "").slice(0, 24), 24)} ${r.owner || "-"}`
   );
   const stale = rows.filter((r) => r.stale).length;
   const ghosts = rows.filter((r) => r.bound === false && !r.stale).length;
@@ -53,6 +63,25 @@ function fmt(rows) {
   if (stale) notes.push(`${stale} stale (dead PID / expired) — run \`portbook gc\``);
   if (ghosts) notes.push(`${ghosts} reserved but nothing is listening — check \`portbook scan\``);
   return [head, ...lines, ...(notes.length ? ["", ...notes.map((n) => "• " + n)] : [])].join("\n");
+}
+
+// Render `portbook fleet` — reservations grouped by machine + what each machine last reported.
+function fmtFleet(f) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  const byMachine = new Map();
+  for (const r of f.reservations) { if (!byMachine.has(r.machine)) byMachine.set(r.machine, []); byMachine.get(r.machine).push(r); }
+  const reports = f.reports || {};
+  const machines = [...new Set([...byMachine.keys(), ...Object.keys(reports)])].sort();
+  const L = [`fleet server: ${f.server}    ${machines.length} machine(s)`, ""];
+  if (!machines.length) return L.concat("(no machines yet — run `portbook report` / reserve from a client)").join("\n");
+  for (const m of machines) {
+    const rs = (byMachine.get(m) || []).sort((a, b) => a.port - b.port);
+    const rep = reports[m];
+    const repNote = rep ? ` — reported ${rep.ecosystem?.summary?.containers ?? 0} container(s) @ ${new Date(rep.at).toLocaleTimeString()}` : "";
+    L.push(`${m}  (${rs.length} reservation(s))${repNote}`);
+    for (const r of rs) L.push(`  ${pad(r.port, 6)} ${pad(r.project, 16)} ${r.purpose || ""}`);
+  }
+  return L.join("\n");
 }
 
 function fmtScan(res, inRange) {
@@ -125,12 +154,16 @@ async function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
   const a = parseArgs(argv.slice(1));
+  // Fleet mode: when $PORTBOOK_SERVER is set, ledger ops (reserve/release/list/check/gc) go to the
+  // shared server; scan/env/serve stay local (they describe THIS machine). See docs/FLEET.md.
+  const remote = process.env.PORTBOOK_SERVER ? await import("../src/client.js") : null;
+  const reg = remote || { reserve, release, list, check, gc };
   try {
     if (!cmd || cmd === "help" || a.help) { console.log(HELP); return; }
-    if (cmd === "where") { console.log(FILE); return; }
+    if (cmd === "where") { console.log(remote ? process.env.PORTBOOK_SERVER : FILE); return; }
     if (cmd === "reserve") {
       const [rangeStart, rangeEnd] = parseRange(a.range);
-      const made = await reserve({
+      const made = await reg.reserve({
         project: a.project, port: num(a.port), count: num(a.count) || 1,
         purpose: typeof a.purpose === "string" ? a.purpose : null,
         owner: typeof a.owner === "string" ? a.owner : null,
@@ -139,9 +172,9 @@ async function main() {
       console.log(a.json ? JSON.stringify(made, null, 2) : made.map((m) => m.port).join("\n"));
       return;
     }
-    if (cmd === "release") { const n = await release({ project: a.project, port: num(a.port), id: a.id }); console.log(`released ${n} reservation(s)`); return; }
+    if (cmd === "release") { const n = await reg.release({ project: a.project, port: num(a.port), id: a.id }); console.log(`released ${n} reservation(s)`); return; }
     if (cmd === "list") {
-      const rows = list({ project: a.project });
+      const rows = await reg.list({ project: a.project }); // await: local list() is sync, remote is async
       const annotated = a["no-probe"] ? rows.map((r) => ({ ...r, bound: null, stale: null })) : await annotate(rows);
       console.log(a.json ? JSON.stringify(annotated, null, 2) : fmt(annotated));
       return;
@@ -176,10 +209,22 @@ async function main() {
     if (cmd === "check") {
       const port = num(argv[1]) ?? num(a.port);
       if (!port) throw new Error("check requires a port, e.g. `portbook check 4100`");
-      console.log(JSON.stringify(await check(port), null, 2));
+      console.log(JSON.stringify(await reg.check(port), null, 2));
       return;
     }
-    if (cmd === "gc") { const removed = await gc(); console.log(`reclaimed ${removed.length} stale reservation(s)`); return; }
+    if (cmd === "gc") { const removed = await reg.gc(); console.log(`reclaimed ${removed.length} stale reservation(s)`); return; }
+    if (cmd === "report") {
+      if (!remote) throw new Error("report needs a fleet server — set PORTBOOK_SERVER=http://<host>:7800");
+      const eco = await remote.report();
+      console.log(`reported ${machineName()} (${eco.summary.listening} ports, ${eco.summary.containers} containers) to ${process.env.PORTBOOK_SERVER}`);
+      return;
+    }
+    if (cmd === "fleet") {
+      if (!remote) throw new Error("fleet needs a fleet server — set PORTBOOK_SERVER=http://<host>:7800");
+      const f = await remote.fleet();
+      console.log(a.json ? JSON.stringify(f, null, 2) : fmtFleet(f));
+      return;
+    }
     console.error(`unknown command: ${cmd}\n`);
     console.log(HELP);
     process.exitCode = 1;

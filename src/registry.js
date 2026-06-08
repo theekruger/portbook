@@ -24,6 +24,11 @@ const nowISO = () => new Date().toISOString();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const validPort = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
 
+// This machine's identity in the registry. Override with $PORTBOOK_MACHINE — useful for a reporter
+// running inside a container/VM that should report a logical name, or to simulate machines in tests.
+// Read live (a function, not a const) so it can change per call.
+export const machineName = () => process.env.PORTBOOK_MACHINE || os.hostname();
+
 function ensureDir() { fs.mkdirSync(DIR, { recursive: true }); }
 
 async function acquireLock(timeoutMs = 5000) {
@@ -79,7 +84,7 @@ export function isPortFree(port, host) {
 // check for holds owned by a different machine (a future fleet/server will reconcile those).
 export function reconcile(reg) {
   const t = Date.now();
-  const me = os.hostname();
+  const me = machineName();
   const kept = [], removed = [];
   for (const r of reg.reservations) {
     const expired = r.expiresAt && Date.parse(r.expiresAt) < t;
@@ -92,7 +97,8 @@ export function reconcile(reg) {
 }
 
 export async function reserve(opts = {}) {
-  const { project, port, count = 1, purpose = null, owner = null, host = null, pid = null, ttlSec = null } = opts;
+  const { project, port, count = 1, purpose = null, owner = null, host = null, pid = null, ttlSec = null,
+    machine = machineName(), probe = true } = opts;
   const rangeStart = opts.rangeStart || 4000;
   const rangeEnd = opts.rangeEnd || 4999;
   if (!project) throw new Error("reserve requires a --project");
@@ -101,24 +107,27 @@ export async function reserve(opts = {}) {
   return withLock(async () => {
     const reg = readRegistry();
     reconcile(reg);
-    const taken = new Map(reg.reservations.map((r) => [r.port, r]));
+    // Conflicts are PER MACHINE: port 5000 on machine A and on machine B don't collide. `probe` runs the
+    // OS-free check locally; a fleet client sets probe:false because it already checked on its own machine.
+    const taken = new Map(reg.reservations.map((r) => [`${r.machine}:${r.port}`, r]));
+    const key = (p) => `${machine}:${p}`;
     const chosen = [];
     if (port != null) {
-      if (taken.has(port)) throw new Error(`port ${port} is already reserved by "${taken.get(port).project}"`);
+      if (taken.has(key(port))) throw new Error(`port ${port} is already reserved on ${machine} by "${taken.get(key(port)).project}"`);
       // `adopt` registers a port you ALREADY run on (skips the free check). Otherwise it must be free.
-      if (!opts.adopt && !(await isPortFree(port, host))) {
+      if (probe && !opts.adopt && !(await isPortFree(port, host))) {
         throw new Error(`port ${port} is in use at the OS level. Use --adopt if this is your own running service.`);
       }
       chosen.push(port);
     } else {
       for (let p = rangeStart; p <= rangeEnd && chosen.length < count; p++) {
-        if (!taken.has(p) && (await isPortFree(p, host))) chosen.push(p);
+        if (!taken.has(key(p)) && (!probe || (await isPortFree(p, host)))) chosen.push(p);
       }
       if (chosen.length < count) throw new Error(`could not find ${count} free port(s) in ${rangeStart}-${rangeEnd}`);
     }
     const expiresAt = ttlSec ? new Date(Date.now() + ttlSec * 1000).toISOString() : null;
     const made = chosen.map((p) => ({
-      id: uid(), port: p, project, purpose, owner, pid, host: host || "*", machine: os.hostname(),
+      id: uid(), port: p, project, purpose, owner, pid, host: host || "*", machine,
       status: opts.adopt ? "active" : "reserved", reservedAt: nowISO(), expiresAt,
     }));
     reg.reservations.push(...made);
@@ -128,13 +137,16 @@ export async function reserve(opts = {}) {
 }
 
 export async function release(opts = {}) {
-  const { project, port, id } = opts;
+  const { project, port, id, machine } = opts;
   if (port == null && !project && !id) throw new Error("release requires --port, --project, or --id");
+  // When `machine` is given (fleet clients pass their own), port/project matches are scoped to it so a
+  // client only releases its own holds; `id` is globally unique so it ignores the scope.
+  const onMachine = (r) => !machine || r.machine === machine;
   return withLock(async () => {
     const reg = readRegistry();
     const before = reg.reservations.length;
     reg.reservations = reg.reservations.filter(
-      (r) => !((id && r.id === id) || (port != null && r.port === port) || (project && r.project === project))
+      (r) => !((id && r.id === id) || (port != null && r.port === port && onMachine(r)) || (project && r.project === project && onMachine(r)))
     );
     writeRegistry(reg);
     return before - reg.reservations.length;
@@ -164,7 +176,7 @@ export function list(opts = {}) {
 // by THIS machine; reservations on another machine report bound:null (unknown from here).
 export async function annotate(rows) {
   const t = Date.now();
-  const me = os.hostname();
+  const me = machineName();
   const listeners = await getListeners();
   const known = listeners.length > 0; // an empty result almost always means enumeration failed
   const listening = new Set(listeners.map((l) => l.port));

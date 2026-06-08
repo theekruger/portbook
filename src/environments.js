@@ -10,10 +10,9 @@
 //   • Containers  — discoverable here: we read each container's PUBLISHED port map (host->container).
 //   • VMs / inside-WSL / other machines — NOT introspectable from outside. The model for those is a
 //     lightweight portbook reporter running inside, reporting up to `portbook serve` (fleet mode).
-import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { list, getListeners } from "./registry.js";
+import { list, getListeners, machineName } from "./registry.js";
 
 const pexec = promisify(execFile);
 
@@ -114,7 +113,7 @@ export async function ecosystem() {
   const ghosts = reservations.filter((r) => !seen.has(r.port)).sort((a, b) => a.port - b.port);
 
   return {
-    machine: os.hostname(),
+    machine: machineName(),
     at: new Date().toISOString(),
     runtimes: { docker: runtimes.includes("docker"), nerdctl: runtimes.includes("nerdctl"), podman: runtimes.includes("podman"), wsl: wsl.length > 0 },
     summary: {

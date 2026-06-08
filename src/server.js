@@ -5,11 +5,16 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { reserve, release, gc, list, check, scan, annotate } from "./registry.js";
+import { reserve, release, gc, list, check, scan, annotate, machineName } from "./registry.js";
 import { ecosystem } from "./environments.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_FILE = path.join(__dirname, "..", "public", "index.html");
+
+// Latest ecosystem each fleet machine has reported (machine -> { machine, ecosystem, at }). In-memory:
+// clients re-report on demand / on a timer, so a server restart just means an empty fleet view until
+// the next round of reports.
+const reports = new Map();
 
 function send(res, code, body, type = "application/json") {
   const data = type === "application/json" ? JSON.stringify(body, null, 2) : body;
@@ -46,13 +51,23 @@ export function createServer() {
       if (req.method === "GET" && p === "/api/scan") return send(res, 200, await scan());
       if (req.method === "GET" && p === "/api/list") {
         const project = url.searchParams.get("project") || undefined;
-        return send(res, 200, await annotate(list({ project })));
+        const rows = list({ project });
+        // ?raw=1 returns reservations un-annotated — fleet clients annotate locally against their own OS.
+        return send(res, 200, url.searchParams.get("raw") ? rows : await annotate(rows));
       }
       if (req.method === "GET" && p.startsWith("/api/check/")) return send(res, 200, await check(Number(p.split("/").pop())));
+      if (req.method === "GET" && p === "/api/fleet") {
+        return send(res, 200, { server: machineName(), at: new Date().toISOString(), reservations: list(), reports: Object.fromEntries(reports) });
+      }
 
       if (req.method === "POST" && p === "/api/reserve") return send(res, 200, await reserve(await readBody(req)));
       if (req.method === "POST" && p === "/api/release") return send(res, 200, { released: await release(await readBody(req)) });
       if (req.method === "POST" && p === "/api/gc") return send(res, 200, { reclaimed: (await gc()).length });
+      if (req.method === "POST" && p === "/api/report") {
+        const b = await readBody(req);
+        if (b && b.machine) reports.set(b.machine, { machine: b.machine, ecosystem: b.ecosystem || null, at: new Date().toISOString() });
+        return send(res, 200, { ok: true, machines: reports.size });
+      }
 
       return send(res, 404, { error: "not found", path: p });
     } catch (e) {

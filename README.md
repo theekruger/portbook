@@ -84,6 +84,17 @@ const { unmanaged, ghosts } = await scan(); // listening-but-unreserved / reserv
 const eco = await ecosystem();              // host + containers + WSL, all cross-referenced
 ```
 
+## Fleet mode (multiple machines)
+Set `PORTBOOK_SERVER=http://<host>:7800` and a machine's `reserve`/`release`/`list`/`check`/`gc`
+coordinate against that shared `portbook serve` authority instead of its local file — so every machine
+shares one registry. Conflicts are **per-machine** (two machines can both use `5000`). `portbook report`
+pushes a machine's ecosystem up; `portbook fleet` shows who's on what, everywhere. Unset the env var and
+it's fully local again. Run the server bound to a Tailscale IP and only your tailnet can reach it.
+Details + the "reporter inside a VM" model: **[docs/FLEET.md](docs/FLEET.md)**.
+
 ## Roadmap
-- **OSS core (this):** the local CLI + library — free.
-- **Fleet tier:** a shared registry across multiple machines + a live dashboard ("who's on what, everywhere"), team reservations, and conflict alerts — the paid layer, and a natural module of a broader agent control plane (MyCnC). The data model already carries a per-reservation `machine`; the design is written up in **[docs/FLEET.md](./docs/FLEET.md)** (one authority + thin clients over your existing Tailscale mesh — *not* a synced file, and that doc explains why).
+- **OSS core (this):** the local CLI + library + dashboard + MCP/editor integrations + the fleet
+  shared-registry core — free.
+- **Fleet tier:** a live cross-machine dashboard ("who's on what, everywhere"), team reservations,
+  conflict alerts, and auth hardening on top of the shared registry above — a natural module of a
+  broader agent control plane (MyCnC).

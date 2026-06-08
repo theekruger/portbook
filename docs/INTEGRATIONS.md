@@ -85,9 +85,11 @@ browser dashboard can call it.
 | `GET /api/scan`         | —                                     | listening: managed / unmanaged / ghosts |
 | `GET /api/list`         | `?project=<name>` (optional)          | reservations (annotated with live state) |
 | `GET /api/check/:port`  | port in path                          | `{ port, reservation, osFree }` |
-| `POST /api/reserve`     | JSON body = reserve opts (`project` required) | the reservation(s) made |
-| `POST /api/release`     | JSON body `{ port | project | id }`   | count released |
+| `GET /api/fleet`        | —                                     | every machine's reservations + each machine's latest report |
+| `POST /api/reserve`     | JSON body = reserve opts (`project` required; `machine`/`probe` for fleet) | the reservation(s) made |
+| `POST /api/release`     | JSON body `{ port | project | id, machine? }` | count released |
 | `POST /api/gc`          | —                                     | reclaimed (stale) reservations |
+| `POST /api/report`      | JSON body `{ machine, ecosystem }`    | `{ ok, machines }` — a machine pushes its ecosystem to the fleet view |
 
 ```bash
 portbook serve --bind 127.0.0.1 --port 7800 &
