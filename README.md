@@ -92,9 +92,17 @@ pushes a machine's ecosystem up; `portbook fleet` shows who's on what, everywher
 it's fully local again. Run the server bound to a Tailscale IP and only your tailnet can reach it.
 Details + the "reporter inside a VM" model: **[docs/FLEET.md](docs/FLEET.md)**.
 
+## portbook Cloud (planned)
+Don't want to run the fleet server yourself? **portbook Cloud** will host it — zero setup, TLS, token
+auth, automatic backups, a hosted dashboard — for ~$5/mo, with a premium **end-to-end-encrypted** tier
+where we can't read your data. The free tool is never gated: you can always self-host the exact same
+server ([FLEET.md](docs/FLEET.md)) for free. The full design + the free/paid line:
+**[docs/CLOUD.md](docs/CLOUD.md)**.
+
 ## Roadmap
-- **OSS core (this):** the local CLI + library + dashboard + MCP/editor integrations + the fleet
-  shared-registry core — free.
-- **Fleet tier:** a live cross-machine dashboard ("who's on what, everywhere"), team reservations,
-  conflict alerts, and auth hardening on top of the shared registry above — a natural module of a
-  broader agent control plane (MyCnC).
+- **OSS core (this) — free, forever:** the CLI + library + dashboard + MCP/editor integrations + the
+  self-hostable fleet shared-registry core. Complete, not crippleware.
+- **portbook Cloud (planned):** optional *managed hosting* of that same fleet server — zero-setup sync,
+  encrypted backups, and an end-to-end-encrypted tier — for people who'd rather not self-host. Open-core
+  done honestly: we charge for operations, never for features. See [docs/CLOUD.md](docs/CLOUD.md). The
+  on-ramp to a broader agent control plane (MyCnC).
