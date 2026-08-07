@@ -174,6 +174,50 @@ serve targets that moved, origins fronting ports the project doesn't hold) and u
 mappings. **Notes** (informational): stale holds `gc` will reclaim, ghosts (reserved, nothing
 listening), and ports listening inside WSL that overlap reservations.
 
+### Enforcement (`portbook verify` + `portbook guard`)
+A convention only works if breaking it is *harder* than following it. Two commands close that gap
+from both ends — one at commit time in the app's repo, one at runtime on the machine.
+
+**`portbook verify` — the repo-side gate.** A project declares the ports it binds in `.portbook.json`:
+
+```json
+{ "project": "myapp", "ports": [{ "port": 4000, "name": "api" }, { "port": 4001, "name": "web" }] }
+```
+
+```bash
+portbook verify --strict     # exit 0 = every declared port is reserved to this project; exit 1 = not
+```
+
+It fails when a declared port isn't reserved, when it's held by *another* project (and tells you to
+`request` it rather than take it), and — under `--strict` — when a `package.json` script hardcodes a
+port nobody declared. Every failure prints the exact command that fixes it. Wire it into
+`.git/hooks/pre-commit` or CI and an app that ignores the convention can't be pushed.
+
+**`portbook guard` — the runtime watcher.** Diffs live listeners against reservations and reports
+every unregistered one, with the reason it is or isn't actionable:
+
+```bash
+portbook guard --once        # one sweep; exit 1 if anything is flagged (cron/CI friendly)
+portbook guard               # watch on an interval
+```
+
+**Alert-only by default — it reports and logs (`~/.portbook/guard.jsonl`) and touches nothing.**
+Termination is opt-in (`{"guard":{"mode":"enforce"}}` in `~/.portbook/config.json`), and even armed it
+may only ever act on a process satisfying **all four** conditions: runs as **you**, lives **under a
+configured dev root** (default `C:\dev`), is **not an OS service**, and is **not on the hard-coded
+denylist** (kernel/session/identity processes, the security stack, VPN and remote-access daemons,
+container/VM backends, init systems, and live datastores like postgres/mysql/mongo/redis — that list
+is *code, not config*, and config can only add to it). Every condition is fail-closed: undeterminable
+means untouchable. A grace period spares just-started processes (bind-then-reserve is a legal race),
+and the check is re-run with a process-start-time comparison immediately before any signal so a
+recycled PID is never hit. Anything that fails a condition is still listed, under `OBSERVED`, with
+the reason — that list is most of the value even if you never arm enforcement.
+
+> **This is not a firewall.** No packet filtering, no Windows Filtering Platform, no firewall rules,
+> no driver, no service install. It's a user-space process reading the same listener table
+> `portbook scan` reads. It can't block traffic and isn't a control for untrusted input — its entire
+> scope is your own dev workloads on your own machine.
+
 ### Tailnet staging origins (`portbook expose`)
 Serving an app to your tailnet with `tailscale serve` has the same collision problem ports do — one
 MagicDNS host, many apps, and service workers/PWAs are origin-scoped — so portbook manages those
@@ -259,10 +303,13 @@ Worth knowing before you lean on it:
 - **It's a cooperative convention, not OS enforcement.** portbook coordinates well-behaved servers and
   agents; it does **not** stop a process from binding a free port it never reserved — the OS still
   hands any port to anyone who asks. The value comes entirely from *everyone* on a machine actually
-  reserving first. Two things narrow the gap: `portbook run` makes compliance a single command, and
-  the [Claude Code hook](integrations/claude-code/) blocks non-compliant commands *inside that
-  harness* — but one tool that hardcodes `3000` outside any harness can still clobber a reservation.
-  Treat `list`/`scan` as the shared map, not a lock.
+  reserving first. Four things narrow the gap: `portbook run` makes compliance a single command, the
+  [Claude Code hook](integrations/claude-code/) blocks non-compliant commands *inside that harness*,
+  `portbook verify` fails a repo's own pre-commit/CI when it binds ports it never declared, and
+  `portbook guard` reports (or, opt-in, terminates) unregistered dev listeners at runtime. None of
+  that is OS-level: a tool that hardcodes `3000` outside every harness can still bind it, and the
+  guard deliberately cannot touch anything that isn't a provable dev workload of yours. Treat
+  `list`/`scan` as the shared map, not a lock.
 - **WSL2 shares the host's localhost — handled, with edges.** A server inside a WSL2 distro is
   reachable (and collidable) on the Windows host's `127.0.0.1`, so `reserve` treats ports listening
   inside **running** distros as taken and `scan`/`doctor` surface them (`wsl:<distro>`). Edges: a

@@ -1,0 +1,6 @@
+{
+  "project": "portbook",
+  "ports": [
+    { "port": 7800, "name": "dashboard (portbook serve)", "optional": true }
+  ]
+}

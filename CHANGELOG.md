@@ -5,6 +5,59 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-08-07
+
+**Enforcement** — the convention now holds from both ends: a repo-side gate that fails before a port
+is ever bound, and a runtime watcher that sees unregistered dev servers on this machine. Still
+**zero runtime dependencies** (Node built-ins only, ESM, Node >= 18).
+
+> Note: 0.6.0 (`run` wrapper, WSL2-aware reserve, audit trail, PID identity, `renew`, `doctor`,
+> negotiation `--wait`, Claude Code enforcement) shipped without a changelog entry; see its commit.
+
+### Added
+- **`portbook verify`** (`src/verify.js`) — the repo-side gate, for pre-commit hooks and CI. A project
+  declares the ports it binds in **`.portbook.json`** (`{"project":"myapp","ports":[{"port":4000,
+  "name":"api"}]}`; plain-array `[4000,4001]` and named-map `{"api":4000}` shorthands both parse, plus
+  an optional `"block":"4000-4099"`), and `verify` exits **1** when a declared port isn't reserved, is
+  reserved to a *different* project, or when the declared block isn't claimed. `--strict` also fails on
+  ports hardcoded in `package.json` scripts that nobody declared (a warning by default). Every failure
+  prints the exact remediation command — including `portbook request` rather than "take it" for a port
+  another project holds. `--json` for scripting; honours fleet mode.
+- **`portbook guard`** (`src/guard.js`) — the runtime watcher: diffs live listeners against
+  reservations on an interval (`--interval`), or one sweep with `--once` (exit 1 when anything is
+  flagged, for cron/CI). Findings are logged to `~/.portbook/guard.jsonl` (rotated, readable back via
+  `readGuardLog`), and a standing alert re-logs at most hourly so a daemon can't spam. Config lives at
+  `~/.portbook/config.json` under a `guard` key (`mode`, `intervalSec`, `graceSec`, `devRoots`,
+  `exemptPorts`, `exemptProcesses`).
+- **`portbook exec`** — an alias of `portbook run`, because both are what people reach for. Same
+  reserve → inject `$PORT` → run → release lifecycle; no second implementation.
+
+### Safety model (guard)
+- **Alert-only by default.** The guard reports and logs; it touches nothing unless
+  `{"guard":{"mode":"enforce"}}` is set in the config file. An unrecognized mode falls back to `alert`.
+- **The four-condition rule.** Even armed, a process may be terminated only when **all four** hold:
+  it runs as the **current user**, its exe/cwd/command line is **under a configured dev root**
+  (default `C:\dev`), it is **not an OS service** (Win32_Service / systemd `system.slice`), and it is
+  **not denylisted**. Each condition is **fail-closed** — undeterminable counts as false.
+- **The denylist is code, not config** (`DENY_NAMES`): kernel/session/identity processes, the security
+  stack, VPN + remote-access daemons, container/VM backends, init systems, and live datastores
+  (postgres, mysql, mongo, redis, …), plus anything whose exe sits under a system directory.
+  `exemptProcesses` only ever *adds* to it — nothing can subtract.
+- **Grace period** (`graceSec`, default 10s) so bind-then-reserve is never punished, and the full check
+  is **re-run with a process-start-time comparison immediately before any signal**, so a PID recycled
+  between scan and action is never hit.
+- **Not a firewall.** No packet filtering, no Windows Filtering Platform, no firewall rules, no driver,
+  no service installation — a user-space process reading the same listener table `portbook scan` reads.
+  Everything that fails a condition is still *reported* (under `OBSERVED`, with the reason); visibility
+  is never what gets traded away.
+
+### Tests
+- `test/guard.js` (73 assertions): each of the four conditions failing **alone** blocks action; the
+  denylist beating a perfect-looking dev process; config being unable to disarm the denylist;
+  dev-root prefix collisions (`C:\development` ≠ `C:\dev`); alert-only default with `terminate()`
+  refusing at the action itself, not just the call site; PID-recycle and re-check aborts; grace
+  outranking enforce; alert dedupe; the `exec`/`run` alias; and `verify`'s exit codes end to end.
+
 ## [0.5.0] - 2026-06-11
 
 Port **negotiation** — when a port you want is held, you ask through the ledger instead of

@@ -58,6 +58,67 @@ rule that prevents incidents like one agent silently killing another project's r
    `portbook log` is the audit trail — who reserved/released/reclaimed which port, when, and why
    (`--port <p>` for one port's history). Check the trail before assuming another agent misbehaved.
    To drop this convention into a new project: `portbook init --write`.
+9. **Declare your project's ports in `.portbook.json`,** and gate on it. The declaration is what turns
+   "please reserve your ports" into something a repo can actually enforce on itself:
+   ```json
+   { "project": "myapp", "block": "4000-4099",
+     "ports": [{ "port": 4000, "name": "api" }, { "port": 4001, "name": "web" }] }
+   ```
+   `portbook verify` exits nonzero unless every declared port is reserved **to that project** — wire
+   it into the repo's pre-commit hook or CI (see "Enforcement" below) so a server that ignores the
+   convention fails before it is ever pushed, let alone bound.
+
+## Enforcement — `guard` (runtime) and `verify` (repo)
+
+The convention above is a rule; these two commands are what make it hold when nobody's reading.
+
+**`portbook verify`** — the repo-side gate. Compares `.portbook.json` against the registry and exits
+1 when a declared port isn't reserved, is held by another project, or when a `package.json` script
+hardcodes a port nobody declared (`--strict` promotes that last one from warning to failure). No
+privileges, no daemon, no OS access — it just fails your commit. Drop this in `.git/hooks/pre-commit`
+or a CI step:
+```bash
+portbook verify --strict || exit 1
+```
+
+**`portbook guard`** — the runtime watcher. Diffs live listeners against reservations on an interval
+and reports every unregistered one. `--once` makes it a cron/CI sweep (exit 1 when there are alerts);
+findings land in `~/.portbook/guard.jsonl`.
+
+### What the guard may act on — the four-condition rule
+
+**The default mode is `alert`: the guard reports and logs, and touches nothing.** Termination is
+opt-in via `~/.portbook/config.json`:
+```json
+{ "guard": { "mode": "enforce", "devRoots": ["C:\\dev"], "graceSec": 10,
+             "exemptPorts": [], "exemptProcesses": [] } }
+```
+Even then, a process may be terminated only when **all four** of these hold — not any, all:
+
+1. **`ownedByUser`** — it runs as the current user. Never another account, never SYSTEM.
+2. **`underDevRoot`** — its exe, cwd, or command line is under a configured dev root (default `C:\dev`).
+3. **`notService`** — it is not a registered OS service (Win32_Service / a systemd `system.slice` unit).
+4. **`notDenylisted`** — its name isn't on the hard-coded system denylist and its exe isn't under a
+   system directory. **The denylist is code, not config** — kernel/session/identity processes, the
+   security stack, VPN/remote-access daemons, container and VM backends, init systems, and live
+   datastores (postgres, mysql, mongo, redis, …) can never be aimed at, whatever a config file says.
+   `exemptProcesses` only ever *adds* to it.
+
+Every condition is **fail-closed**: if it can't be determined (no tooling, no permission, unknown
+platform), it counts as *false* and the process is untouchable. A **grace period** (`graceSec`,
+default 10s) means a just-started process is never flagged — bind-then-reserve is a legal race. And
+before any signal the guard **re-runs the whole check and compares the process start time**, so a PID
+recycled between scan and action is never hit. Anything failing a condition is still *reported*, under
+`OBSERVED`, with the reason — visibility is never the thing that gets traded away.
+
+### What this is NOT
+
+**This is not a firewall.** There is no packet filtering, no Windows Filtering Platform, no firewall
+rule manipulation, no driver, no kernel component, and no service installation. The guard is an
+ordinary user-space process reading the same listener table `portbook scan` already reads. It cannot
+block traffic, cannot protect the machine from anything remote, and is not a security control for
+untrusted input. Its whole scope is *your own dev workloads on your own machine*, and its only teeth
+are an opt-in, four-gated, logged termination of a process you started.
 
 ## Known reserved blocks (do not bind these unless they're yours)
 List your project's long-lived ports — or the **range** it owns — here as you adopt them. Prefer

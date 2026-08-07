@@ -3,6 +3,8 @@ import { reserve, release, renew, list, check, gc, scan, annotate, machineName, 
 import { ecosystem } from "../src/environments.js";
 import { wslListenerPorts } from "../src/wsl.js";
 import * as tailscale from "../src/tailscale.js";
+import { guardOnce, guardDaemon, readGuardConfig, CONFIG_FILE, GUARD_LOG } from "../src/guard.js";
+import { verify as verifyRepo, DECL_FILE } from "../src/verify.js";
 
 function parseArgs(argv) {
   const out = { _: [] };
@@ -32,6 +34,7 @@ const HELP = `portbook — machine-wide port registry (so agents & servers stop 
 Usage:
   portbook run --project <name> [--port <p>] [--range <a-b>] [--env PORT] [--ttl <s>] -- <cmd> [args...]
                                                             # reserve → run cmd with $PORT set → release on exit
+                                                            # (alias: portbook exec)
   portbook reserve --project <name> [--port <p> | --count <n>] [--range <a-b>]
                    [--purpose "..."] [--owner <agent>] [--pid <pid>] [--ttl <seconds>] [--adopt] [--json]
   portbook release (--project <name> | --port <p> | --id <id>)
@@ -56,6 +59,16 @@ Usage:
                                                             # the audit trail: who reserved/released/reclaimed what, when
   portbook doctor [--json]                                  # health report: stale holds, block intrusions,
                                                             # WSL overlaps, fleet reachability, tailscale origins
+  portbook guard [--once] [--interval <s>] [--json]         # watch for UNREGISTERED dev listeners.
+                                                            # ALERT-ONLY by default — enforcement is opt-in
+                                                            # (guard.mode:"enforce" in ~/.portbook/config.json)
+                                                            # and can only ever act on a process that is
+                                                            # yours + under a dev root + not a service +
+                                                            # not denylisted. Never touches the OS/firewall.
+  portbook verify [--project <p>] [--file <f>] [--strict] [--json]
+                                                            # repo gate (pre-commit/CI): every port this
+                                                            # project declares in .portbook.json must be
+                                                            # reserved to it. Exits 1 when it isn't.
   portbook env [--json]                                     # full ecosystem: host + containers + WSL
   portbook serve [--port 7800] [--bind 127.0.0.1] [--open]  # live web dashboard (zero-dependency)
   portbook mcp                                              # MCP stdio server (JSON-RPC) for AI agent harnesses
@@ -108,13 +121,18 @@ first, against the shared machine-wide registry (\`portbook\` is on PATH).
   grants (you get the port) or denies.
 - Answer asks against your own holds: \`portbook inbox\`, then \`portbook grant <id>\` or
   \`portbook deny <id> --note "<why>"\`.
+- **Declare this project's ports** in \`.portbook.json\` and gate on them, so a server that ignores
+  the convention fails before it's ever pushed:
+  \`{"project":"<name>","ports":[{"port":4000,"name":"api"}]}\` + \`portbook verify --strict\` in
+  pre-commit/CI (exits 1 unless every declared port is reserved to this project).
 - \`portbook log\` is the audit trail (who reserved/released/reclaimed what, when);
-  \`portbook doctor\` is the health check. Add \`--json\` to any read for scripting.
+  \`portbook doctor\` is the health check; \`portbook guard --once\` lists dev servers listening
+  without a reservation (alert-only). Add \`--json\` to any read for scripting.
 `;
 
 // Verb + flag vocab for `portbook completion` — keep in sync with HELP above.
-const VERBS = "run reserve release renew adopt expose origins block blocks request inbox requests grant deny list scan log doctor env serve mcp check gc fleet report import init completion where help";
-const FLAGS = "--project --port --count --range --purpose --owner --pid --ttl --adopt --json --from --reason --wait --timeout --note --id --block --blocks --https --env --op --limit --file --write --bind --open --no-probe --help";
+const VERBS = "run exec reserve release renew adopt expose origins block blocks request inbox requests grant deny list scan log doctor guard verify env serve mcp check gc fleet report import init completion where help";
+const FLAGS = "--project --port --count --range --purpose --owner --pid --ttl --adopt --json --from --reason --wait --timeout --note --id --block --blocks --https --env --op --limit --file --write --bind --open --no-probe --once --interval --strict --help";
 const COMPLETIONS = {
   bash: `# portbook bash completion — eval "$(portbook completion bash)" or drop in /etc/bash_completion.d/
 _portbook() {
@@ -332,6 +350,57 @@ function fmtDoctor(d) {
 }
 
 // Strict `--range a-b`: both bounds must be positive integers (e.g. 4200-4299) — anything else exits 1.
+// The guard report. Two sections on purpose, and the SECOND one is the point: ALERTS is what the
+// guard considers yours to fix, OBSERVED is everything else listening that portbook doesn't know
+// about — with the reason it's untouchable spelled out, so "why didn't it flag X" is never a mystery.
+function fmtGuard(r) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  const age = (s) => (s == null ? "-" : s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : s < 172800 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`);
+  const armed = r.mode === "enforce";
+  const lines = [
+    `machine: ${r.machine} · mode: ${r.mode.toUpperCase()}${armed ? " (termination ARMED — four-gated)" : " (alert-only — nothing will be terminated)"}`,
+    `dev roots: ${r.devRoots.join(", ") || "(none configured — nothing can qualify as dev-workload)"}`,
+    `listening: ${r.listening} · managed by portbook: ${r.managed}`,
+    "",
+  ];
+  lines.push(`ALERTS (${r.alerts.length}) — unregistered listeners that ARE dev workload${armed ? " · will be terminated" : ""}`);
+  if (!r.alerts.length) lines.push("  (none — every dev-workload listener on this machine is reserved)");
+  else {
+    lines.push(`${pad("PORT", 6)} ${pad("PID", 8)} ${pad("PROCESS", 18)} ${pad("AGE", 6)} WHAT`);
+    for (const f of r.alerts) lines.push(`${pad(f.port, 6)} ${pad(f.pid ?? "-", 8)} ${pad((f.proc || "-").slice(0, 18), 18)} ${pad(age(f.ageSec), 6)} ${(f.exe || f.cmd || "-").slice(0, 70)}`);
+    lines.push("", "  → reserve it: portbook adopt <port> --project <name>   (or restart it under `portbook run`)");
+  }
+  if (r.grace.length) lines.push("", `GRACE (${r.grace.length}) — dev workload, but younger than the grace window (bind-then-reserve is legal)`,
+    ...r.grace.map((f) => `  ${pad(f.port, 6)} ${pad(f.proc || "-", 18)} ${age(f.ageSec)} old`));
+  lines.push("", `OBSERVED (${r.observed.length}) — unregistered, NOT provably dev workload · the guard will never touch these`);
+  if (!r.observed.length) lines.push("  (none)");
+  else {
+    lines.push(`${pad("PORT", 6)} ${pad("PID", 8)} ${pad("PROCESS", 18)} WHY IT'S UNTOUCHABLE`);
+    for (const f of r.observed) lines.push(`${pad(f.port, 6)} ${pad(f.pid ?? "-", 8)} ${pad((f.proc || "-").slice(0, 18), 18)} ${f.reasons.join("; ")}`);
+  }
+  return lines.join("\n");
+}
+// One line per logged event, for the daemon's live output (the same rows land in guard.jsonl).
+const fmtGuardEvent = (e) =>
+  `${new Date().toISOString().slice(11, 19)} ${e.op.toUpperCase()} port ${e.port} pid ${e.pid ?? "-"} ${e.proc || "?"}` +
+  `${e.exe ? ` (${e.exe})` : ""}${e.reason ? ` — ${e.reason}` : ""}`;
+
+// verify's output is remediation-first: every failure prints the exact command that fixes it, because
+// this runs in someone else's repo, in a pre-commit hook, where nobody wants to go read our docs.
+function fmtVerify(r) {
+  const lines = [`${r.file}${r.project ? ` · project "${r.project}"` : ""}`];
+  if (r.declared.length) {
+    const mark = { ok: "ok", unreserved: "MISSING", "wrong-project": "CONFLICT", "unreserved-optional": "optional, not held" };
+    lines.push(...r.checks.map((c) => `  ${String(c.port).padEnd(6)} ${(c.name || "").padEnd(16)} ${mark[c.status] || c.status}${c.heldBy ? ` → held by "${c.heldBy}"` : ""}`));
+  }
+  for (const w of r.warnings) lines.push("", `WARN: ${w}`);
+  for (const p of r.problems) lines.push("", `FAIL: ${p}`);
+  lines.push("", r.ok
+    ? `verify OK — ${r.declared.length} declared port(s) reserved to this project${r.warnings.length ? ` (${r.warnings.length} warning(s))` : ""}`
+    : `verify FAILED — ${r.problems.length} problem(s)${r.strict ? " (--strict: warnings count as problems)" : ""}`);
+  return lines.join("\n");
+}
+
 function parseRange(v) {
   if (v === undefined) return [undefined, undefined];
   const m = typeof v === "string" ? v.match(/^(\d+)-(\d+)$/) : null;
@@ -405,7 +474,8 @@ async function main() {
       console.log(a.json ? JSON.stringify(made, null, 2) : made.map((m) => m.port).join("\n"));
       return;
     }
-    if (cmd === "run") {
+    if (cmd === "run" || cmd === "exec") {
+      // `exec` is an alias — one lifecycle wrapper, two names, because both are what people reach for.
       // The whole port lifecycle in ONE command — reserve, inject, record, release — so the right
       // thing is also the lazy thing (each step someone must remember is a step that gets skipped):
       //   portbook run --project webapp -- npm run dev
@@ -413,8 +483,8 @@ async function main() {
       // too), runs the command with stdio passed through, and releases the hold when it exits —
       // Ctrl-C included. The hold carries OUR pid (we live exactly as long as the child), so even a
       // hard-killed wrapper can't leak the port past the next gc/reserve.
-      if (!a.project || typeof a.project !== "string") throw new Error("run requires --project <name>");
-      if (!childArgv || !childArgv.length) throw new Error("run requires a command after `--`, e.g. `portbook run --project webapp -- npm run dev`");
+      if (!a.project || typeof a.project !== "string") throw new Error(`${cmd} requires --project <name>`);
+      if (!childArgv || !childArgv.length) throw new Error(`${cmd} requires a command after \`--\`, e.g. \`portbook ${cmd} --project webapp -- npm run dev\``);
       const [rangeStart, rangeEnd] = parseRange(a.range);
       const made = await reg.reserve({
         project: a.project, port: requireInt("--port", a.port), count: 1,
@@ -809,6 +879,48 @@ async function main() {
       }
       if (report.unmanaged.length || report.problems.length) process.exitCode = 1; // loud: nonzero so CI/scripts catch it — in --json mode too
       console.log(a.json ? JSON.stringify(report, null, 2) : fmtDoctor(report));
+      return;
+    }
+    if (cmd === "guard") {
+      // The runtime half of enforcement. `scan` shows you unmanaged listeners when you happen to
+      // look; guard is the same diff, watched, classified, and logged — so the collision is found
+      // when it happens rather than when it breaks something. Default mode is ALERT: it reports and
+      // records, and touches nothing. See src/guard.js for the four-condition rule.
+      const cfg = readGuardConfig({
+        ...(a.interval !== undefined ? { intervalSec: requireInt("--interval", a.interval) } : {}),
+      });
+      if (a.once || a.json) {
+        const r = await guardOnce({ config: cfg });
+        if (a.json) { console.log(JSON.stringify(r, null, 2)); }
+        else console.log(fmtGuard(r));
+        // Exit 1 when there's something to act on, so `portbook guard --once` works as a CI/cron gate.
+        if (r.alerts.length) process.exitCode = 1;
+        return;
+      }
+      console.error(`portbook guard: watching every ${cfg.intervalSec}s — mode=${cfg.mode.toUpperCase()}` +
+        `${cfg.mode === "alert" ? " (alert-only: nothing will be terminated)" : " (ENFORCE: four-gated termination is ARMED)"}` +
+        `\n  dev roots: ${cfg.devRoots.join(", ") || "(none — nothing can be classified dev-workload)"}` +
+        `\n  config: ${CONFIG_FILE}   log: ${GUARD_LOG}\n  Ctrl-C to stop.`);
+      const h = guardDaemon({
+        config: cfg,
+        onReport: (r) => { for (const f of r.logged) console.log(fmtGuardEvent(f)); },
+        onError: (e) => console.error(`portbook guard: scan failed (${e?.message || e}) — retrying next interval`),
+      });
+      for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { h.stop(); console.error("\nportbook guard: stopped"); process.exit(0); });
+      await new Promise(() => {}); // run until signalled
+    }
+    if (cmd === "verify") {
+      // The repo-side half: cheap, privilege-free, and it fails BEFORE anything binds. Point a
+      // pre-commit hook or CI job at it in each consuming repo.
+      const r = await verifyRepo({
+        project: typeof a.project === "string" ? a.project : undefined,
+        file: typeof a.file === "string" ? a.file : undefined,
+        strict: !!a.strict,
+        list: async () => reg.list({}), listBlocks: async () => reg.listBlocks({}),
+      });
+      if (a.json) { console.log(JSON.stringify(r, null, 2)); }
+      else console.log(fmtVerify(r));
+      if (!r.ok) process.exitCode = 1;
       return;
     }
     if (cmd === "env" || cmd === "ecosystem") {
