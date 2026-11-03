@@ -10,6 +10,8 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { reserve, release, renew, list, check, gc, scan, annotate, reserveBlock, releaseBlock, listBlocks, requestPort, inbox, outbox, resolveRequest, readEvents } from "./registry.js";
 import { ecosystem } from "./environments.js";
+import { machineOverview, wslDistros, buildkitStatus, listImages } from "./machine.js";
+import { buildLockState } from "./buildlock.js";
 
 // serverInfo reports the REAL package version, read once at load — a hardcoded literal here sat at
 // 0.2.0 across two releases and pointed anyone debugging tool behavior at the wrong changelog.
@@ -228,6 +230,53 @@ const TOOLS = [
       required: ["id"],
     },
     run: (a) => resolveRequest({ ...a, action: "deny" }),
+  },
+  // ── the machine/VM/WSL coordinator ───────────────────────────────────────────────────────────
+  // READ-ONLY on purpose. These tools REPORT the state of the machine below the port registry —
+  // which WSL distros are responsive, where the LIVE containerd socket is, whether buildkitd is
+  // healthy, what the build lock is doing. Starting or stopping a daemon is a mutating act an
+  // agent should take through the CLI, where the confirmation rules live.
+  {
+    name: "machine",
+    description: "The machine/VM/WSL picture: WSL distros and whether each is actually RESPONSIVE (not merely 'running'), the LIVE containerd socket path (the one to pass to nerdctl --address), buildkitd's health, and the kubernetes context. Use this before any container or build command — it answers 'where do the sockets actually live on THIS machine'.",
+    inputSchema: {
+      type: "object",
+      properties: { distro: { type: "string", description: "Target a specific WSL distro instead of auto-detecting one." } },
+    },
+    run: (a) => machineOverview({ distro: a.distro }),
+  },
+  {
+    name: "wsl_list",
+    description: "Every installed WSL distro with its state and a READINESS verdict. 'running' is what Windows reports; 'ready' is whether the distro actually answers a command — a distro can be running and still not be usable.",
+    inputSchema: { type: "object", properties: {} },
+    run: () => wslDistros(),
+  },
+  {
+    name: "buildkit_status",
+    description: "Is buildkitd healthy on this machine, and on which socket? Reports the socket path and worker count, plus every candidate socket that was checked. Returns alive:false when buildkitd is stopped or its socket is stale.",
+    inputSchema: {
+      type: "object",
+      properties: { distro: { type: "string", description: "Target a specific WSL distro." } },
+    },
+    run: (a) => buildkitStatus({ distro: a.distro }),
+  },
+  {
+    name: "images",
+    description: "Images in a containerd namespace. The k8s.io namespace holds the images a cluster pulls; use it to confirm an image tag exists BEFORE rolling it out.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        namespace: { type: "string", description: "containerd namespace (default k8s.io)." },
+        distro: { type: "string", description: "Target a specific WSL distro." },
+      },
+    },
+    run: (a) => listImages({ namespace: a.namespace, distro: a.distro }),
+  },
+  {
+    name: "build_lock",
+    description: "Who holds the cross-project image-build lock on this machine, and why. Builds contend for the same buildkitd and content store, so they are serialized; check this when a build is unexpectedly blocked.",
+    inputSchema: { type: "object", properties: {} },
+    run: () => buildLockState(),
   },
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));

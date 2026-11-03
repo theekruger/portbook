@@ -246,6 +246,47 @@ Tailscale IP (`--bind`) and the very same process becomes the shared registry fo
 > tiny portbook reporter running *inside* each, reporting up to `portbook serve`. See
 > [docs/FLEET.md](docs/FLEET.md).
 
+### The machine coordinator
+
+`portbook env` shows what is *running*. `portbook machine` shows what the **runtime underneath it**
+is actually doing — and answers the questions that block work on a container/VM dev box:
+
+```console
+$ portbook machine
+machine: win32    target distro: rancher-desktop
+
+WSL DISTROS:
+  Ubuntu                   ready                      v2  (default)
+  rancher-desktop          ready                      v2
+
+CONTAINERD:
+  /var/run/docker/containerd/containerd.sock       LIVE   server v2.3.2 · client v2.2.2
+  use it:  nerdctl --address /var/run/docker/containerd/containerd.sock <cmd>
+
+BUILDKIT:
+  container e4f16accc3a7                           LIVE   namespace moby  (no host socket)
+
+KUBERNETES:
+  context default · 8 namespace(s): buildx, cert-manager, default, foodie, ...
+```
+
+- **The live containerd socket.** The path *moves* (Docker-managed vs k3s-managed vs plain), and a
+  tool's default socket is frequently wrong — `nerdctl` on this box points at
+  `/run/k3s/containerd/containerd.sock`, which doesn't exist, while the live one is
+  `/var/run/docker/containerd/containerd.sock`. The coordinator probes the candidates and keeps the
+  first that **answers**, then hands you the exact `--address` to use.
+- **Readiness, not just "Running".** A WSL distro can be running and still not answer. The `ready`
+  column is a measurement.
+- **buildkitd in two shapes** — a standalone daemon with a host socket, or a container-managed
+  builder with **no host socket at all**. `portbook buildkit start` will never start a second
+  daemon on a path a live one owns (that shadows the first one's listener and breaks it).
+- **`portbook build`** serializes image builds across projects, so contention stops looking like
+  random failures.
+- **`portbook rollout`** plans an image → k3s rollout (dry run by default; `--apply` to change the
+  cluster).
+
+Full guide: **[docs/MACHINE.md](docs/MACHINE.md)**.
+
 ## How it works
 - **Storage:** one JSON at `~/.portbook/registry.json` (override with `PORTBOOK_DIR`). Each entry records who/why/PID/TTL plus the `machine` (hostname) that holds it; every mutation is also appended to `events.jsonl` (the audit trail).
 - **Concurrency-safe:** an atomic `mkdir` lock serializes reserve/release across processes. The holder stamps the lock with an owner token and heartbeats it while it works, so releases only ever remove the holder's own lock — and a crashed holder's lock (no heartbeat for >15s) is taken over atomically by exactly one waiter. Writes are atomic (temp + rename).
@@ -263,7 +304,8 @@ Full guide: **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)**.
 - **AI agent harnesses** (Claude Code, Codex, Cursor, Windsurf, Hermes) — the **MCP server**: `portbook mcp`
   speaks JSON-RPC over stdio and exposes `reserve`/`release`/`renew`/`list`/`check`/`scan`/`ecosystem`/`gc`/`log` —
   plus the block-territory tools `reserve_block`/`list_blocks`/`release_block` and the negotiation
-  tools `request_port`/`inbox`/`my_requests`/`grant_request`/`deny_request` — as tools.
+  tools `request_port`/`inbox`/`my_requests`/`grant_request`/`deny_request` — as tools, and the
+  **read-only machine-coordinator** tools `machine`/`wsl_list`/`buildkit_status`/`images`/`build_lock`.
   Config + per-client setup in [integrations/mcp/](integrations/mcp/) (e.g. `claude mcp add portbook -- portbook mcp`).
 - **Claude Code enforcement** — a zero-dependency **PreToolUse hook** that denies Bash commands which
   would kill or bind a port another project reserved (and, in strict mode, any unreserved bind):

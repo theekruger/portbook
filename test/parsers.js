@@ -4,7 +4,7 @@
 // Tests must not inherit fleet config (docs/FLEET.md tells users to export these in the profile) —
 // scrub BEFORE importing src modules, hence the dynamic import.
 for (const k of ["PORTBOOK_SERVER", "PORTBOOK_TOKEN", "PORTBOOK_MACHINE"]) delete process.env[k];
-const { parseSs, parseLsof, parseNetstat, parsePowershell } = await import("../src/registry.js");
+const { parseSs, parseLsof, parseNetstat, parsePowershell, parseListenerRows } = await import("../src/registry.js");
 const { parseWslList } = await import("../src/environments.js");
 
 let pass = 0, fail = 0;
@@ -152,6 +152,29 @@ const find = (rows, port) => rows.find((r) => r.port === port);
   let threw = false;
   try { parsePowershell("not json"); } catch { threw = true; }
   ok("powershell: invalid JSON throws (wrapper falls back to netstat)", threw);
+}
+
+// ── Get-NetTCPConnection listener rows: trusted vs. needs-a-probe ──────────────────────────────────
+// The WSL2 localhost relay's sockets come back with a BLANK State, so `-State Listen` and netstat's
+// LISTENING scan both miss them even though binding those ports fails. They are separated here and
+// confirmed by a real bind probe at the call site.
+{
+  const sample = JSON.stringify([
+    { port: 135, pid: 1148, proc: "svchost", state: "Listen" },
+    { port: 53200, pid: 19016, proc: "host-switch", state: "" },
+    { port: 53201, pid: 4428, proc: "wslrelay", state: "" },
+    { port: 8443, pid: 10608, proc: "tailscaled", state: "Listen" },
+    { port: 63000, pid: 99, proc: "chrome", state: "Established" },
+    { port: 63001, pid: 99, proc: "chrome", state: "TimeWait" },
+  ]);
+  const { trusted, candidates } = parseListenerRows(sample);
+  ok("rows whose State says Listen are trusted", trusted.length === 2 && find(trusted, 135));
+  ok("rows with a BLANK State become probe candidates", candidates.length === 2 && find(candidates, 53200) && find(candidates, 53201));
+  ok("a populated non-Listen state is never a listener", !trusted.some((r) => r.port === 63000) && !candidates.some((r) => r.port === 63000));
+  ok("TimeWait is not a listener either", !trusted.some((r) => r.port === 63001) && !candidates.some((r) => r.port === 63001));
+  ok("the candidate keeps its pid and process name", (() => { const r = find(candidates, 53200); return r && r.pid === 19016 && r.proc === "host-switch"; })());
+  ok("a bare JSON object (not an array) is accepted", parseListenerRows(JSON.stringify({ port: 1, pid: 2, state: "Listen" })).trusted.length === 1);
+  ok("empty input → no rows", parseListenerRows("[]").trusted.length === 0 && parseListenerRows("[]").candidates.length === 0);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

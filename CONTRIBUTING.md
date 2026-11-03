@@ -36,6 +36,11 @@ touches your real registry:
 - `test/import.js` — `portbook import`: migrate local reservations into a shared server (subprocess
   server with its own `PORTBOOK_DIR`), asserting the migration and an idempotent re-run.
 - `test/auth.js` — `PORTBOOK_TOKEN` bearer auth on the HTTP API.
+- `test/machine.js` — the machine coordinator's pure parsers (version blocks, nerdctl's JSONL image
+  list, kubectl contexts, OpenRC status, image refs, buildkit containers). Hermetic: no WSL, no
+  containerd, no kubectl needed on any OS.
+- `test/buildlock.js` — the cross-project build lock: contention, stale-lock takeover, heartbeats,
+  and the "a failed build still releases the lock" guarantee.
 
 Add or extend a suite for any behavior you change, and after touching the core or CLI also eyeball
 `portbook list` and `portbook scan` by hand.
@@ -46,6 +51,10 @@ Add or extend a suite for any behavior you change, and after touching the core o
 src/registry.js      core: lock-guarded JSON registry + OS reconciliation. ALL reservation logic.
 src/environments.js  environment providers (containers + WSL) and ecosystem(). Imports registry.js
                      one direction only — never make registry.js import this (avoids a cycle).
+src/wsl.js           WSL enumeration + the in-distro listener probe. Imports nothing (no cycle).
+src/machine.js       the machine/VM/WSL coordinator: distro lifecycle + readiness, containerd socket
+                     discovery, buildkitd health, images, k8s context, rollout planning.
+src/buildlock.js     cross-project image-build serialization (a file lock under $PORTBOOK_DIR).
 src/server.js        zero-dep http server: JSON API + serves public/index.html. Basis for fleet mode.
 src/client.js        the fleet client used when $PORTBOOK_SERVER is set (sends $PORTBOOK_TOKEN).
 src/mcp.js           the MCP server (JSON-RPC over stdio).

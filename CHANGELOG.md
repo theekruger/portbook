@@ -5,6 +5,73 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-03
+
+**The machine coordinator** — portbook grows a layer *underneath* the port registry: the
+machine/VM/WSL runtime that decides whether a port can exist at all. Still **zero runtime
+dependencies** (Node built-ins only, ESM, Node >= 18).
+
+> Note: this release was written against a live Rancher Desktop + k3s box, and the first
+> implementation of `buildkit start` **broke the machine's buildkitd** by starting a second daemon
+> on a socket a live one already owned. The rules below are the ones that failure taught.
+
+### Added
+- **`portbook machine`** (`src/machine.js`) — the whole machine picture in one command: WSL distros
+  and whether each actually **responds** (a measured readiness verdict, not Windows' "Running"),
+  the **live containerd socket** with the exact `nerdctl --address` to use, buildkitd's health and
+  owner, and the Kubernetes context. `--json`, `--distro <name>`.
+- **Containerd socket discovery / canonicalization.** The socket path *moves* between Docker-managed
+  (`/var/run/docker/containerd/containerd.sock`), k3s-managed (`/run/k3s/containerd/containerd.sock`)
+  and plain containerd, and a tool's default is often the wrong one. The coordinator probes the
+  candidates and keeps the first that **answers** — existence alone is not proof, since a stale
+  socket file outlives a crashed daemon.
+- **`portbook wsl list|start|stop`** — distro lifecycle, with a readiness probe that never boots a
+  stopped distro as a side effect. `stop` uses `--terminate`, freeing one distro without tearing
+  down the whole VM.
+- **`portbook buildkit status|start`** — buildkitd's health in the two shapes it actually comes in:
+  a **standalone daemon** with a host socket, and a **container-managed** builder (Rancher
+  Desktop's, or a k3s `k3s-builder` DaemonSet) with **no host socket at all**. `status` reports
+  which one is live and who owns it.
+- **`portbook build --project <p> -- <cmd>`** — cross-project **image-build serialization**
+  (`src/buildlock.js`). Two projects building at once contend for the same buildkitd and content
+  store, and the resulting failures look random rather than like contention. The lock records who
+  holds it and until when; it is released even when the build fails; a crashed holder's lock is
+  reclaimed automatically, so it can never wedge the machine.
+- **`portbook images [--namespace <ns>]`** — images in a containerd namespace (the `k8s.io`
+  namespace is where a cluster keeps its images).
+- **`portbook rollout --namespace <ns> --deployment <dep> --image <ref> [--apply]`** — plan (dry
+  run by default) or apply an image → k3s rollout. The write is an explicit, separate step.
+- **MCP tools** — `machine`, `wsl_list`, `buildkit_status`, `images`, `build_lock`. Deliberately
+  **read-only**: starting or stopping a daemon is a mutating act and belongs in the CLI.
+- **`docs/MACHINE.md`** — the coordinator's guide.
+
+### The one-socket-one-owner rule
+- **A socket has exactly one owner.** Starting a second `buildkitd` on a path a live daemon binds
+  **shadows** the first daemon's listener: the first keeps running against an orphaned inode, the
+  second may crash-loop, and the socket ends up answering nobody. `portbook buildkit start` now
+  reports an already-running buildkitd and **touches nothing**, and refuses to start a rival when
+  a buildkitd process is running but nothing answers for it.
+- **Readiness decides success, never the exit code.** `rc-service buildkitd start` returns 0 even
+  when the daemon then fails to come up. The coordinator polls until the socket answers.
+- **Never hardcode a containerd path in a service.** A service pointing at a containerd socket from
+  a previous layout starts a daemon that dies on a respawn loop — and, because it also wants the
+  buildkit socket, it can shadow the real owner. The coordinator compares the service's configured
+  address against the discovered one and reports the mismatch instead of starting it.
+- **"No socket" is not "no buildkitd".** A container-managed builder has no host socket at all;
+  reporting the absence as "buildkitd is down" was wrong, and is now `mode: "container"`.
+
+### Fixed
+- **Windows listener enumeration no longer loses real listeners.** `Get-NetTCPConnection -State
+  Listen` (and `netstat`'s `LISTENING` scan) **miss** the sockets that WSL2's localhost relay
+  creates — the NetTCPIP provider reports those with a **blank** State, so the State filter drops
+  them, even though binding those ports fails with `EADDRINUSE`. On this machine that hid the
+  `wslrelay`/`host-switch` listeners (e.g. `53200`), so `scan`/`list`/`doctor`/`guard` under-reported
+  what was actually bound. The enumeration now asks for every *listener-shaped* connection (foreign
+  endpoint = unspecified address, port 0 — the same locale-proof tell `parseNetstat` uses) and
+  confirms the blank-State ones with a **real bind probe**. This is strictly additive: it can only
+  add ports that provably fail to bind, so it can never report a phantom or block a free port.
+  Two previously-failing `test/smoke.js` assertions now pass (they were failing on `v0.7.0` too).
+
 ## [0.7.0] - 2026-08-07
 
 **Enforcement** — the convention now holds from both ends: a repo-side gate that fails before a port

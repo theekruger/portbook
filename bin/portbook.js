@@ -5,6 +5,8 @@ import { wslListenerPorts } from "../src/wsl.js";
 import * as tailscale from "../src/tailscale.js";
 import { guardOnce, guardDaemon, readGuardConfig, CONFIG_FILE, GUARD_LOG } from "../src/guard.js";
 import { verify as verifyRepo, DECL_FILE } from "../src/verify.js";
+import { machineOverview, wslDistros, startWsl, stopWsl, buildkitStatus, startBuildkit, listImages, k8sStatus, planRollout, applyRollout } from "../src/machine.js";
+import { acquireBuildLock, releaseBuildLock, buildLockState } from "../src/buildlock.js";
 
 function parseArgs(argv) {
   const out = { _: [] };
@@ -70,6 +72,17 @@ Usage:
                                                             # project declares in .portbook.json must be
                                                             # reserved to it. Exits 1 when it isn't.
   portbook env [--json]                                     # full ecosystem: host + containers + WSL
+  portbook machine [--distro <name>] [--json]                # the machine/VM/WSL picture: distros + readiness,
+                                                            # the LIVE containerd socket, buildkitd, k8s context
+  portbook wsl list [--json]                                # installed distros + whether each is RESPONSIVE
+  portbook wsl start <distro> | portbook wsl stop <distro>   # distro lifecycle
+  portbook buildkit status [--json] [--distro <name>]        # is buildkitd healthy, and on which socket?
+  portbook buildkit start [--distro <name>] [--timeout <s>]   # start it (openrc → systemd → bare, in that order)
+  portbook images [--namespace <ns>] [--json]                # images in a containerd namespace (k8s.io by default)
+  portbook build --project <name> [--owner <o>] [--wait <s>] -- <cmd> [args...]
+                                                            # run an image build SERIALIZED against other projects
+  portbook rollout --namespace <ns> --deployment <dep> --image <ref> [--container <c>] [--apply]
+                                                            # plan (default) or apply an image → k3s rollout
   portbook serve [--port 7800] [--bind 127.0.0.1] [--open]  # live web dashboard (zero-dependency)
   portbook mcp                                              # MCP stdio server (JSON-RPC) for AI agent harnesses
   portbook check <port>                                     # is a port reserved and/or OS-free? (JSON)
@@ -95,6 +108,9 @@ Examples:
   portbook origins                                          # every tracked tailnet staging origin
   portbook request --port 5173 --from webapp --reason "vite default"   # negotiate for a held port
   portbook env                                              # containers labeled by name/image
+  portbook machine                                          # distros + the LIVE containerd socket + buildkitd
+  portbook buildkit start                                   # buildkitd wasn't running — start it here
+  portbook build --project alkahest -- nerdctl build -t app:latest .
   portbook serve --open                                     # open the dashboard in your browser
   portbook scan --range 4000-9000`;
 
@@ -131,8 +147,8 @@ first, against the shared machine-wide registry (\`portbook\` is on PATH).
 `;
 
 // Verb + flag vocab for `portbook completion` — keep in sync with HELP above.
-const VERBS = "run exec reserve release renew adopt expose origins block blocks request inbox requests grant deny list scan log doctor guard verify env serve mcp check gc fleet report import init completion where help";
-const FLAGS = "--project --port --count --range --purpose --owner --pid --ttl --adopt --json --from --reason --wait --timeout --note --id --block --blocks --https --env --op --limit --file --write --bind --open --no-probe --once --interval --strict --help";
+const VERBS = "run exec reserve release renew adopt expose origins block blocks request inbox requests grant deny list scan log doctor guard verify env machine wsl buildkit images build rollout serve mcp check gc fleet report import init completion where help";
+const FLAGS = "--project --port --count --range --purpose --owner --pid --ttl --adopt --json --from --reason --wait --timeout --note --id --block --blocks --https --env --op --limit --file --write --bind --open --no-probe --once --interval --strict --distro --namespace --deployment --image --container --apply --help";
 const COMPLETIONS = {
   bash: `# portbook bash completion — eval "$(portbook completion bash)" or drop in /etc/bash_completion.d/
 _portbook() {
@@ -408,6 +424,114 @@ function parseRange(v) {
   return [requireInt("--range start", m[1]), requireInt("--range end", m[2])];
 }
 
+// ── machine/VM/WSL coordinator renderers ───────────────────────────────────────────────────────────
+
+// Render `portbook machine` — the whole machine picture in one screen: which distros are up and
+// RESPONSIVE, which containerd socket actually answers, buildkitd's health, and the k8s context.
+function fmtMachine(m) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  const L = [`machine: ${m.platform}    target distro: ${m.distro || "(none found)"}`, ""];
+
+  L.push("WSL DISTROS:");
+  if (!m.distros.length) L.push("  (none installed — or this is not Windows)");
+  for (const d of m.distros) {
+    // "running" is what `wsl -l -v` claims; "ready" is what we measured. A distro that is running
+    // but not answering is the case worth surfacing, so the two are separate columns.
+    const state = !d.running ? "stopped" : d.ready ? "ready" : "running, NOT responding";
+    L.push(`  ${pad(d.name, 24)} ${pad(state, 26)} v${d.version}${d.default ? "  (default)" : ""}`);
+  }
+
+  L.push("", "CONTAINERD:");
+  const c = m.containerd || {};
+  if (c.socket) {
+    L.push(`  ${pad(c.socket, 48)} LIVE   server ${c.version || "?"} · client ${c.client || "?"}`);
+    L.push(`  use it:  nerdctl --address ${c.socket} <cmd>`);
+  } else {
+    L.push(`  (no live socket — ${c.reason || "no candidate answered"})`);
+  }
+  for (const p of c.candidates || []) {
+    if (p.alive) continue;
+    L.push(`  ${pad(p.socket, 48)} ${p.present ? "stale (socket file, no daemon)" : "-"}`);
+  }
+
+  L.push("", "BUILDKIT:");
+  const b = m.buildkit || {};
+  if (b.mode === "socket") {
+    L.push(`  ${pad(b.socket, 48)} LIVE   ${b.workers} worker(s)  (standalone daemon)`);
+  } else if (b.mode === "container") {
+    L.push(`  ${pad("container " + b.owner.id, 48)} LIVE   namespace ${b.owner.namespace}  (no host socket)`);
+  } else {
+    L.push(`  ${pad(b.socket || "(no socket)", 48)} ${b.socketAlive ? "answering" : "not running"}`);
+    L.push(`  start it:  portbook buildkit start${m.distro ? ` --distro ${m.distro}` : ""}`);
+  }
+
+  L.push("", "KUBERNETES:");
+  const k = m.k8s || {};
+  if (k.reachable) {
+    L.push(`  context ${k.current || "(none)"} · ${k.namespaces.length} namespace(s): ${k.namespaces.join(", ")}`);
+  } else {
+    L.push(`  (unreachable — ${k.reason || "kubectl failed"})`);
+  }
+  return L.join("\n");
+}
+
+// Render `portbook wsl list` — the distro table with the readiness verdict.
+function fmtWsl(rows) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  if (!rows.length) return "(no WSL distros found — or this is not Windows)";
+  const head = `${pad("DISTRO", 24)} ${pad("STATE", 12)} ${pad("READY", 8)} ${pad("VERSION", 9)} DEFAULT`;
+  const lines = rows.map((d) => {
+    const ready = d.running ? (d.ready ? "yes" : "NO") : "-";
+    return `${pad(d.name, 24)} ${pad(d.running ? "running" : "stopped", 12)} ${pad(ready, 8)} ${pad("v" + d.version, 9)} ${d.default ? "yes" : ""}`;
+  });
+  return [head, ...lines].join("\n");
+}
+
+// Render `portbook buildkit status` — buildkitd comes in two shapes (a standalone daemon with a
+// host socket, or a container-managed builder with none), so both are reported.
+function fmtBuildkit(b) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  const L = [`distro: ${b.distro || "(none found)"}`];
+  if (b.mode === "socket") {
+    L.push(`buildkitd: LIVE via socket ${b.socket}  (${b.workers} worker(s))`);
+  } else if (b.mode === "container") {
+    L.push(`buildkitd: LIVE as container ${b.owner.id} in namespace ${b.owner.namespace}  (no host socket)`);
+  } else {
+    L.push("buildkitd: not running");
+    L.push(`start it:  portbook buildkit start${b.distro ? ` --distro ${b.distro}` : ""}`);
+  }
+  for (const p of b.candidates || []) {
+    L.push(`  ${pad(p.socket, 48)} ${p.alive ? "LIVE" : p.present ? "stale" : "-"}`);
+  }
+  for (const c of b.containers || []) {
+    L.push(`  ${pad("container " + c.id, 48)} ${c.running ? "running" : "stopped"}  (namespace ${c.namespace})`);
+  }
+  return L.join("\n");
+}
+
+// Render `portbook images` — the containerd namespace's image table.
+function fmtImages(r) {
+  const pad = (s, n) => String(s ?? "").padEnd(n);
+  if (!r.images.length) return `namespace ${r.namespace}: (no images)${r.error ? " — " + r.error : ""}`;
+  const head = `${pad("REPOSITORY", 28)} ${pad("TAG", 20)} ${pad("ID", 14)} ${pad("SIZE", 10)} PLATFORM`;
+  const lines = r.images.map((i) => `${pad(i.repository, 28)} ${pad(i.tag || "<none>", 20)} ${pad(i.id, 14)} ${pad(i.size, 10)} ${i.platform}`);
+  return [`namespace: ${r.namespace}${r.socket ? `   (${r.socket})` : ""}`, "", head, ...lines].join("\n");
+}
+
+// Render `portbook rollout` — the plan. The commands are shown, not run, unless --apply was given.
+function fmtRollout(p) {
+  const L = [
+    `namespace:  ${p.namespace}`,
+    `deployment: ${p.deployment}`,
+    `container:  ${p.container}`,
+    `current:    ${p.currentImage}`,
+    `new:        ${p.newImage}`,
+  ];
+  if (!p.changed) L.push("", "no change — the deployment already runs that image");
+  else L.push("", "would run:", ...p.commands.map((c) => "  " + c));
+  return L.join("\n");
+}
+
 function fmtEnv(e) {
   const pad = (s, n) => String(s ?? "").padEnd(n);
   const rt = Object.keys(e.runtimes).filter((k) => e.runtimes[k]).join(", ") || "none detected";
@@ -445,6 +569,30 @@ function openBrowser(url) {
   const spec = process.platform === "win32" ? ["cmd", ["/c", "start", "", url]]
     : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
   import("node:child_process").then(({ spawn }) => { try { spawn(spec[0], spec[1], { detached: true, stdio: "ignore" }).unref(); } catch { /* best-effort */ } });
+}
+
+// Spawn a child command and wait for it, resolving with its exit code. Windows `.cmd` shims
+// (npm, npx, pnpm…) aren't directly spawnable and surface ENOENT — those retry through cmd.exe,
+// with each arg quoted so spaces survive the shell's re-join. Same shape as `portbook run`.
+async function spawnChild(cmd0, args, opts = {}) {
+  const { spawn } = await import("node:child_process");
+  const env = opts.env || process.env;
+  return new Promise((resolve) => {
+    let child;
+    const fail = (e) => { console.error("portbook: " + (e?.message || e)); resolve(1); };
+    try {
+      child = spawn(cmd0, args, { stdio: "inherit", env });
+    } catch (e) { return fail(e); }
+    child.on("error", (e) => {
+      if (process.platform !== "win32" || e?.code !== "ENOENT") return fail(e);
+      const q = (s) => (/[\s&|<>^"]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s);
+      child = spawn([cmd0, ...args].map(q).join(" "), { stdio: "inherit", env, shell: true });
+      child.on("exit", (code) => resolve(code ?? 0));
+      child.on("error", fail);
+    });
+    child.on("exit", (code) => resolve(code ?? 0));
+    for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { try { child?.kill(sig); } catch { /* gone */ } });
+  });
 }
 
 async function main() {
@@ -926,6 +1074,105 @@ async function main() {
     if (cmd === "env" || cmd === "ecosystem") {
       const e = await ecosystem();
       console.log(a.json ? JSON.stringify(e, null, 2) : fmtEnv(e));
+      return;
+    }
+    // ── the machine/VM/WSL coordinator ───────────────────────────────────────────────────────────
+    if (cmd === "machine") {
+      const m = await machineOverview({ distro: typeof a.distro === "string" ? a.distro : undefined });
+      console.log(a.json ? JSON.stringify(m, null, 2) : fmtMachine(m));
+      return;
+    }
+    if (cmd === "wsl") {
+      const sub = a._[0] || "list";
+      if (sub === "list") {
+        const rows = await wslDistros();
+        console.log(a.json ? JSON.stringify(rows, null, 2) : fmtWsl(rows));
+        return;
+      }
+      if (sub === "start" || sub === "stop") {
+        const name = a._[1];
+        if (!name) throw new Error(`wsl ${sub} requires a distro name, e.g. \`portbook wsl ${sub} rancher-desktop\``);
+        const r = sub === "start" ? await startWsl(name) : await stopWsl(name);
+        console.log(a.json ? JSON.stringify(r, null, 2)
+          : (r.ok ? `${name}: ${sub === "start" ? "started" : "stopped"}` : `${name}: ${sub} failed — ${r.error}`));
+        if (!r.ok) process.exitCode = 1;
+        return;
+      }
+      throw new Error(`unknown wsl subcommand: ${sub} (list|start|stop)`);
+    }
+    if (cmd === "buildkit") {
+      const sub = a._[0] || "status";
+      const distro = typeof a.distro === "string" ? a.distro : undefined;
+      if (sub === "status") {
+        const b = await buildkitStatus({ distro });
+        console.log(a.json ? JSON.stringify(b, null, 2) : fmtBuildkit(b));
+        if (!b.alive) process.exitCode = 1; // a dead buildkitd is a real problem, not a note
+        return;
+      }
+      if (sub === "start") {
+        const t = requireInt("--timeout", a.timeout);
+        const r = await startBuildkit({ distro, timeoutMs: t ? t * 1000 : undefined });
+        console.log(a.json ? JSON.stringify(r, null, 2)
+          : (r.ok ? `buildkitd started via ${r.strategy} in ${r.distro}${r.supervised ? "" : "  (NOT supervised — it dies with the WSL session)"}`
+                  : `buildkitd did not start — ${r.error}`));
+        if (!r.ok) process.exitCode = 1;
+        return;
+      }
+      throw new Error(`unknown buildkit subcommand: ${sub} (status|start)`);
+    }
+    if (cmd === "images") {
+      const r = await listImages({
+        namespace: typeof a.namespace === "string" ? a.namespace : undefined,
+        distro: typeof a.distro === "string" ? a.distro : undefined,
+      });
+      console.log(a.json ? JSON.stringify(r, null, 2) : fmtImages(r));
+      if (r.error) process.exitCode = 1;
+      return;
+    }
+    if (cmd === "build") {
+      // Run an image build SERIALIZED against every other project on this machine. Two projects
+      // building at once contend for the same buildkitd and the same content store, and the
+      // resulting failures look random rather than like contention.
+      if (!childArgv || !childArgv.length) throw new Error("build requires a command: `portbook build --project <name> -- <cmd> [args...]`");
+      const project = typeof a.project === "string" ? a.project : null;
+      if (!project) throw new Error("build requires --project (the build lock is per-project)");
+      const got = await acquireBuildLock({
+        project,
+        owner: typeof a.owner === "string" ? a.owner : null,
+        waitSec: requireInt("--wait", a.wait) ?? 120,
+      });
+      if (!got.ok) { console.error("portbook: " + got.error); process.exitCode = 1; return; }
+      const [cmd0, ...args] = childArgv;
+      console.error(`portbook: build lock held by "${project}" — running ${cmd0}${args.length ? " " + args.join(" ") : ""}`);
+      let code = 0;
+      try {
+        code = await spawnChild(cmd0, args);
+      } finally {
+        releaseBuildLock({ token: got.lock.token }); // released even when the build fails
+      }
+      process.exitCode = code;
+      return;
+    }
+    if (cmd === "rollout") {
+      // Plan by default; --apply is the explicit, mutating step. A rollout rewrites a live
+      // Deployment's image, so the dry run is the default and the write is opt-in.
+      const plan = await planRollout({
+        namespace: typeof a.namespace === "string" ? a.namespace : undefined,
+        deployment: typeof a.deployment === "string" ? a.deployment : undefined,
+        image: typeof a.image === "string" ? a.image : undefined,
+        container: typeof a.container === "string" ? a.container : undefined,
+        distro: typeof a.distro === "string" ? a.distro : undefined,
+      });
+      if (!plan.ok) { console.error("portbook: " + plan.error); process.exitCode = 1; return; }
+      if (!a.apply) {
+        console.log(fmtRollout(plan));
+        console.log("\n(dry run — re-run with --apply to change the cluster)");
+        return;
+      }
+      const res = await applyRollout(plan, { distro: typeof a.distro === "string" ? a.distro : undefined });
+      console.log(a.json ? JSON.stringify(res, null, 2)
+        : (res.ok ? `rollout complete: ${plan.namespace}/${plan.deployment} → ${plan.newImage}` : `rollout failed — ${res.error}`));
+      if (!res.ok) process.exitCode = 1;
       return;
     }
     if (cmd === "serve") {

@@ -67,6 +67,36 @@ rule that prevents incidents like one agent silently killing another project's r
    `portbook verify` exits nonzero unless every declared port is reserved **to that project** — wire
    it into the repo's pre-commit hook or CI (see "Enforcement" below) so a server that ignores the
    convention fails before it is ever pushed, let alone bound.
+10. **Before you touch a container runtime, ask the machine.** On a box that runs WSL, Rancher
+   Desktop, or k3s, the container tools' default socket is often wrong, and a distro can be
+   "running" without being usable. One command answers all of it:
+   ```bash
+   portbook machine
+   ```
+   It reports the WSL distros and whether each actually **responds**, the **live** containerd
+   socket (the one to pass to `nerdctl --address`), buildkitd's health and its owner, and the
+   Kubernetes context. **Use the socket it prints — never guess one.** (The path moves: a
+   Docker-managed containerd is at `/var/run/docker/containerd/containerd.sock`, a k3s-managed one
+   at `/run/k3s/containerd/containerd.sock`, and a tool's default is often the wrong one of the
+   two.)
+11. **Never start a second daemon on a socket another one owns.** `portbook buildkit start`
+   enforces this: it reports an already-running buildkitd and leaves it alone, and it refuses to
+   start a rival on a path a live daemon already binds. That shadowing breaks the first daemon in
+   a way that looks like "buildkit is broken".
+
+## Container builds
+
+Image builds contend for the same buildkitd and the same content store. Two projects building at
+once on one machine produce failures that look random — "build killed", "no space left on device",
+"context deadline exceeded" — rather than like contention. **Serialize them:**
+
+```bash
+portbook build --project <name> --owner <agent> -- nerdctl build -t <image>:<tag> .
+```
+
+The lock records who holds it and until when. It is released even when the build fails, and a
+crashed build's lock is reclaimed automatically — it can never wedge the machine. See
+[docs/MACHINE.md](docs/MACHINE.md).
 
 ## Enforcement — `guard` (runtime) and `verify` (repo)
 

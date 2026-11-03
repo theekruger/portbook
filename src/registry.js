@@ -735,16 +735,68 @@ export function parsePowershell(text) {
   return arr.filter((x) => x && x.port).map((x) => ({ port: Number(x.port), pid: x.pid ?? null, proc: x.proc || null }));
 }
 
+// The rows Get-NetTCPConnection reports for LISTENER-SHAPED connections, split by how much we can
+// trust them:
+//
+//   trusted   — the row's State literally says "Listen". Taken at face value.
+//   candidates — the row's State is EMPTY. Those are real listeners that the NetTCPIP provider
+//                leaves unclassified: on a machine with WSL2's localhost relay, the relay's own
+//                sockets (wslrelay / host-switch) come back with a blank State, so BOTH
+//                `Get-NetTCPConnection -State Listen` and netstat's LISTENING scan miss them —
+//                even though binding those ports fails with EADDRINUSE. They are confirmed by a
+//                real bind probe instead (see winListeners).
+//
+// A row with a POPULATED, non-Listen state is an established/closing connection and is never a
+// listener.
+export function parseListenerRows(text) {
+  const j = JSON.parse((String(text).trim() || "[]"));
+  const arr = Array.isArray(j) ? j : [j];
+  const trusted = new Map(), candidates = new Map();
+  for (const x of arr) {
+    if (!x || !x.port) continue;
+    const row = { port: Number(x.port), pid: x.pid ?? null, proc: x.proc || null };
+    const state = String(x.state || "").trim();
+    if (/^listen$/i.test(state)) {
+      if (!trusted.has(row.port)) trusted.set(row.port, row);
+    } else if (!state) {
+      if (!candidates.has(row.port)) candidates.set(row.port, row);
+    }
+  }
+  return { trusted: [...trusted.values()], candidates: [...candidates.values()] };
+}
+
+// The PowerShell that produces those rows.
+//
+// NOTE THE MISSING `-State Listen` FILTER — that is the whole point. Filtering by State is exactly
+// what loses the WSL relay's listeners (their State is blank), so we ask for every listener-SHAPED
+// connection instead: a listener's FOREIGN endpoint is the unspecified address with port 0, while
+// every other TCP state has a real remote endpoint. That is the same locale-proof tell parseNetstat
+// uses, and it does not depend on the State column at all.
+const PS_LISTENER_ROWS =
+  "Get-NetTCPConnection -EA SilentlyContinue | Where-Object { $_.RemotePort -eq 0 -and " +
+  "($_.RemoteAddress -eq '0.0.0.0' -or $_.RemoteAddress -eq '::' -or [string]::IsNullOrEmpty($_.RemoteAddress)) } | " +
+  "ForEach-Object { $n=$null; try { $n=(Get-Process -Id $_.OwningProcess -EA Stop).ProcessName } catch {}; " +
+  "[pscustomobject]@{ port=[int]$_.LocalPort; pid=$_.OwningProcess; proc=$n; state=[string]$_.State } } | ConvertTo-Json -Compress";
+
 async function winListeners() {
   // Prefer Get-NetTCPConnection (locale-independent, gives the owning PID directly); fall back to
   // parsing `netstat -ano` if PowerShell or the NetTCPIP module isn't available.
-  const ps =
-    "Get-NetTCPConnection -State Listen | Group-Object LocalPort | ForEach-Object {" +
-    " $o=$_.Group[0]; $n=$null; try { $n=(Get-Process -Id $o.OwningProcess -EA Stop).ProcessName } catch {};" +
-    " [pscustomobject]@{ port=[int]$_.Name; pid=$o.OwningProcess; proc=$n } } | ConvertTo-Json -Compress";
   try {
-    const { stdout } = await pexec("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 12000, maxBuffer: 1 << 22 });
-    return parsePowershell(stdout);
+    const { stdout } = await pexec("powershell", ["-NoProfile", "-NonInteractive", "-Command", PS_LISTENER_ROWS], { timeout: 20000, maxBuffer: 1 << 22 });
+    const { trusted, candidates } = parseListenerRows(stdout);
+    const out = new Map(trusted.map((r) => [r.port, r]));
+    // Confirm the blank-State candidates with a REAL bind probe: a port that cannot be bound IS in
+    // use, and a port that binds fine is not a listener (the table keeps stale and
+    // bound-but-never-listening sockets around). This can only ADD ports that are provably taken —
+    // it can never report a phantom, so it can never block a genuinely free port.
+    await Promise.all(candidates.map(async (r) => {
+      const pr = await probePort(r.port);
+      if (!pr.free && !DENIED.has(pr.code)) out.set(r.port, r); // EADDRINUSE = in use; EACCES = unbindable
+    }));
+    // netstat is a second opinion: it sees interface-specific binds the CIM provider may classify
+    // differently. Union it in — it never removes a port the table already confirmed.
+    for (const l of await netstatListeners()) if (!out.has(l.port)) out.set(l.port, l);
+    return [...out.values()].sort((a, b) => a.port - b.port);
   } catch {
     return netstatListeners();
   }
